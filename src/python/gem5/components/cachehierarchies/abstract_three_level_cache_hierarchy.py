@@ -50,3 +50,4 @@ class AbstractThreeLevelCacheHierarchy:
         self._l2_assoc = l2_assoc
         self._l3_size = l3_size
         self._l3_assoc = l3_assoc
+
