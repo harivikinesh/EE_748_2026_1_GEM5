@@ -37,7 +37,7 @@ output = args.output_root.resolve()
 # Replace each None with the instruction count derived from its SimPoints.
 # None deliberately prevents launching with an unanswered assignment value.
 specs = {
-    "astar": ("473.astar", "astar", 10000000),
+    "astar": ("473.astar", "astar", 10000005),
     # "bzip2": ("401.bzip2", "bzip2", None),
     # "hmmer": ("456.hmmer", "hmmer", None),
     # "lbm": ("470.lbm", "lbm", None),
