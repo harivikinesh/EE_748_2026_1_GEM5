@@ -37,15 +37,15 @@ output = args.output_root.resolve()
 # Replace each None with the instruction count derived from its SimPoints.
 # None deliberately prevents launching with an unanswered assignment value.
 specs = {
-    "astar": ("473.astar", "astar", None),
-    "bzip2": ("401.bzip2", "bzip2", None),
-    "hmmer": ("456.hmmer", "hmmer", None),
-    "lbm": ("470.lbm", "lbm", None),
-    "mcf": ("429.mcf", "mcf", None),
-    "milc": ("433.milc", "milc", None),
-    "namd": ("444.namd", "namd", None),
-    "sphinx": ("482.sphinx3", "sphinx_livepretend", None),
-    "gamess": ("416.gamess", "gamess", None),
+    "astar": ("473.astar", "astar", 10000000),
+    # "bzip2": ("401.bzip2", "bzip2", None),
+    # "hmmer": ("456.hmmer", "hmmer", None),
+    # "lbm": ("470.lbm", "lbm", None),
+    # "mcf": ("429.mcf", "mcf", None),
+    # "milc": ("433.milc", "milc", None),
+    # "namd": ("444.namd", "namd", None),
+    # "sphinx": ("482.sphinx3", "sphinx_livepretend", None),
+    # "gamess": ("416.gamess", "gamess", None),
 }
 selected = args.benchmarks or list(specs)
 if len(set(selected)) != len(selected):
@@ -110,7 +110,7 @@ def run(name):
     config = (
         REPO
         / "configs/ee748"
-        / ("se_kvm.py" if args.mode == "kvm" else "se.py")
+        / ("se_kvm_lru.py" if args.mode == "kvm" else "se.py")
     )
     command = [
         str(REPO / "build/X86/gem5.opt"),
@@ -219,3 +219,4 @@ finally:
     timing_path.write_text(json.dumps(record, indent=2) + "\n")
     print(f"Batch wall time: {elapsed:.1f} seconds; {timing_path}", flush=True)
 raise SystemExit(exit_code)
+
