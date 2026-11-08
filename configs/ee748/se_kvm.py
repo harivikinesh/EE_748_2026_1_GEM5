@@ -2,9 +2,10 @@ import argparse
 import shlex
 from pathlib import Path
 
+import m5
 from gem5.components.boards.simple_board import SimpleBoard
-from gem5.components.cachehierarchies.classic.private_l1_private_l2_cache_hierarchy import (
-    PrivateL1PrivateL2CacheHierarchy,
+from gem5.components.cachehierarchies.classic.private_l1_private_l2_private_l3_cache_hierarchy import (
+    PrivateL1PrivateL2PrivateL3CacheHierarchy,
 )
 from gem5.components.memory.single_channel import SingleChannelDDR3_1600
 from gem5.components.processors.cpu_types import (
@@ -23,6 +24,7 @@ from gem5.resources.resource import (
 from gem5.simulate.exit_event import ExitEvent
 from gem5.simulate.simulator import Simulator
 from gem5.utils.requires import requires
+from m5.objects import *
 
 # Parse Command Line Arguments
 # --------------------------------------------------------------------------------------------------------------------
@@ -72,36 +74,46 @@ parser.add_argument(
     default="3GHz",
     help="Clk freq of the board. Same as CPU freq in this case.",
 )
-parser.add_argument(
-    "--mem-size", type=str, default="8GiB", help="Size of DRAM"
-)
-
 # Cache hierarchy
 parser.add_argument("--l1i-size", type=str, default="32KiB")
 parser.add_argument("--l1d-size", type=str, default="32KiB")
 parser.add_argument("--l2-size", type=str, default="256KiB")
+parser.add_argument("--l3-size", type=str, default="1MiB")
+
 # Course cache extensions (defaults preserve the original hierarchy).
-parser.add_argument("--l1i-assoc", type=int, default=8)
-parser.add_argument("--l1i-tag-latency", type=int, default=1)
-parser.add_argument("--l1i-data-latency", type=int, default=1)
-parser.add_argument("--l1i-response-latency", type=int, default=1)
-parser.add_argument("--l1d-assoc", type=int, default=8)
-parser.add_argument("--l1d-tag-latency", type=int, default=1)
-parser.add_argument("--l1d-data-latency", type=int, default=1)
-parser.add_argument("--l1d-response-latency", type=int, default=1)
-parser.add_argument("--l2-assoc", type=int, default=4)
+parser.add_argument("--l1i-assoc", type=int, default=4)
+parser.add_argument("--l1i-mshrs", type=int, default=32)
+parser.add_argument("--l1i-tag-latency", type=int, default=4)
+parser.add_argument("--l1i-data-latency", type=int, default=4)
+parser.add_argument("--l1i-response-latency", type=int, default=4)
+
+parser.add_argument("--l1d-assoc", type=int, default=4)
+parser.add_argument("--l1d-mshrs", type=int, default=32)
+parser.add_argument("--l1d-tag-latency", type=int, default=4)
+parser.add_argument("--l1d-data-latency", type=int, default=4)
+parser.add_argument("--l1d-response-latency", type=int, default=4)
+
+parser.add_argument("--l2-assoc", type=int, default=8)
+parser.add_argument("--l2-mshrs", type=int, default=64)
 parser.add_argument("--l2-tag-latency", type=int, default=10)
 parser.add_argument("--l2-data-latency", type=int, default=10)
-parser.add_argument("--l2-response-latency", type=int, default=1)
+parser.add_argument("--l2-response-latency", type=int, default=10)
+
+parser.add_argument("--l3-assoc", type=int, default=16)
+parser.add_argument("--l3-mshrs", type=int, default=64)
+parser.add_argument("--l3-tag-latency", type=int, default=20)
+parser.add_argument("--l3-data-latency", type=int, default=20)
+parser.add_argument("--l3-response-latency", type=int, default=20)
+parser.add_argument("--l3-replacement-policy", type=str, default="LRURP")
+parser.add_argument(
+    "--mem-size", type=str, default="4GiB", help="Size of DRAM"
+)
+
 parser.add_argument("--stdin-file", help="File supplied to benchmark stdin")
 parser.add_argument(
     "--library-path", help="Library path for the simulated binary"
 )
 args = parser.parse_args()
-if 0 < args.fastforward_insts <= 10_000_000:
-    parser.error(
-        "KVM fast-forward must exceed 10,000,000 instructions; use se.py for short runs"
-    )
 if (
     args.fastforward_insts < 0
     or min(args.warmup_insts, args.detailed_insts) <= 0
@@ -109,8 +121,10 @@ if (
     parser.error(
         "Fast-forward must be nonnegative; warmup/detail must be positive"
     )
-if args.num_cores < 1:
-    parser.error("--num-cores must be positive")
+if args.fastforward_insts <= 10_000_000:
+    parser.error("Use se_run.py for fast-forward counts up to 10,000,000")
+if args.num_cores != 1:
+    parser.error("Phase instruction positions require --num-cores=1")
 if args.input_file and args.inputs:
     parser.error("Use either --inputs or --input-file")
 # --------------------------------------------------------------------------------------------------------------------
@@ -124,13 +138,19 @@ RESET = "\033[0m"
 
 # === Memory Heirarchy ===
 # --------------------------------------------------
-cache_hierarchy = PrivateL1PrivateL2CacheHierarchy(
+cache_hierarchy = PrivateL1PrivateL2PrivateL3CacheHierarchy(
     l1i_size=args.l1i_size,
     l1d_size=args.l1d_size,
     l2_size=args.l2_size,
+    l3_size=args.l3_size,
     l1i_assoc=args.l1i_assoc,
     l1d_assoc=args.l1d_assoc,
     l2_assoc=args.l2_assoc,
+    l3_assoc=args.l3_assoc,
+    l1i_mshrs=args.l1i_mshrs,
+    l1d_mshrs=args.l1d_mshrs,
+    l2_mshrs=args.l2_mshrs,
+    l3_mshrs=args.l3_mshrs,
     l1i_tag_latency=args.l1i_tag_latency,
     l1i_data_latency=args.l1i_data_latency,
     l1i_response_latency=args.l1i_response_latency,
@@ -140,6 +160,10 @@ cache_hierarchy = PrivateL1PrivateL2CacheHierarchy(
     l2_tag_latency=args.l2_tag_latency,
     l2_data_latency=args.l2_data_latency,
     l2_response_latency=args.l2_response_latency,
+    l3_tag_latency=args.l3_tag_latency,
+    l3_data_latency=args.l3_data_latency,
+    l3_response_latency=args.l3_response_latency,
+    l3_replacement_policy=args.l3_replacement_policy,
 )
 memory = SingleChannelDDR3_1600(size=args.mem_size)
 # --------------------------------------------------
@@ -148,7 +172,7 @@ memory = SingleChannelDDR3_1600(size=args.mem_size)
 # ---------------------------------------------------------------------------------
 requires(
     isa_required=ISA.X86,  # Ensures that the gem5 binary is built with X86 ISA
-    kvm_required=True,  # Ensures that the host machine has KVM support
+    kvm_required=True,
 )
 # SwitchableProcessor expects a dictonary, mapping string keys -> lists of SimpleCore
 switchable_cores = {
@@ -169,6 +193,21 @@ switchable_cores = {
         for i in range(args.num_cores)
     ],
 }
+
+o3 = switchable_cores["o3"][0].get_simobject()
+o3.fetchWidth = 4
+o3.decodeWidth = 4
+o3.issueWidth = 4
+o3.commitWidth = 4
+o3.instQueues = [IQUnit(numEntries=64)]
+o3.LQEntries = 32
+o3.SQEntries = 32
+o3.numROBEntries = 192
+o3.branchPred = BranchPredictor(
+    conditionalBranchPred=TAGE_SC_L_8KB(),
+    btb=SimpleBTB(numEntries=4096),
+    ras=ReturnAddrStack(numEntries=32),
+)
 
 if args.fastforward_insts > 0:
     starting_cores = "kvm"
@@ -220,17 +259,12 @@ board.set_se_binary_workload(
 
 # Simulator flow setup
 # ----------------------------------------------------------------------------------------------------
-def exit_event_handler():  # This function must be defined before defining the simulator as the simulator will call this function on exit events to decide what to do next
-    """
-    Generator used by Simulator.on_exit_event for ExitEvent.MAX_INSTS.
-    Each yield False continues the simulation; yield True stops the simulator.
-    The order is:
-    1) KVM (fast-forward-Stage-1)    -> switch to ATOMIC
-    2) ATOMIC (fast-forward-Stage-2) -> switch to O3
-    3) TIMING (warmup)               -> switch to O3
-    4) O3 (detailed)                 -> stop
-    """
-    # 1) Stage-1 Fast-forward completed (KVM)
+simulation_completed = False
+
+
+def exit_event_handler():
+    global simulation_completed
+
     core_type = processor.get_cores()[0].get_type()
     if args.fastforward_insts > 0:
         actual_sim_insts = simulator.get_instruction_count()
@@ -251,7 +285,7 @@ def exit_event_handler():  # This function must be defined before defining the s
             )
             print("Increase atomic_fastforward_insts as needed.")
             print(f"Exiting simulation.{RESET}")
-            yield True  # exit simulation
+            yield True
         adjusted_atomic_fastforward_limit = (
             atomic_fastforward_insts - overshoot_insts
         )
@@ -259,12 +293,13 @@ def exit_event_handler():  # This function must be defined before defining the s
             f"{BOLD_YELLOW}Adjusted atomic fastforward limit = {adjusted_atomic_fastforward_limit} instructions{RESET}"
         )
         simulator.schedule_max_insts(adjusted_atomic_fastforward_limit)
-        yield False  # continue simulation
+        yield False
 
-    # 2) Stage-2 Fast-forward completed (ATOMIC)
     if args.fastforward_insts > 0:
         actual_sim_insts = simulator.get_instruction_count()
-        overshoot_insts = actual_sim_insts - adjusted_atomic_fastforward_limit
+        overshoot_insts = (
+            actual_sim_insts - adjusted_atomic_fastforward_limit
+        )
         print(
             f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (fast-forward-2)."
         )
@@ -283,18 +318,17 @@ def exit_event_handler():  # This function must be defined before defining the s
                 "Decrease --fastforward-insts and/or atomic_fast_forward_insts as needed."
             )
             print(f"Exiting simulation.{RESET}")
-            yield True  # exit simulation
+            yield True
         adjusted_warmup_limit = args.warmup_insts - overshoot_insts
         print(
             f"{BOLD_YELLOW}Adjusted warmup limit = {adjusted_warmup_limit} instructions{RESET}"
         )
         simulator.schedule_max_insts(adjusted_warmup_limit)
-        yield False  # continue simulation
+        yield False
 
-    # 3) Warmup completed (TIMING)
     actual_sim_insts = simulator.get_instruction_count()
     print(
-        f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (warmup)."
+        f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (warmup).{RESET}"
     )
     if args.fastforward_insts > 0:
         overshoot_insts = actual_sim_insts - adjusted_warmup_limit
@@ -305,25 +339,25 @@ def exit_event_handler():  # This function must be defined before defining the s
             print(
                 f"{BOLD_RED}Warning: Not enough instructions left for detailed phase."
             )
-            print("Decrease ----warmup-insts as needed.")
+            print("Decrease --warmup-insts as needed.")
             print(f"Exiting simulation.{RESET}")
-            yield True  # exit simulation
+            yield True
+
     processor.switch_to_processor("o3")
     core_type = processor.get_cores()[0].get_type()
     print(f"{BOLD_BLUE}Switched to {core_type} (detailed){RESET}")
     board.set_mem_mode(get_mem_mode(core_type))
+    m5.stats.reset()
     simulator.schedule_max_insts(args.detailed_insts)
-    yield False  # continue simulation
+    yield False
 
-    # 4) Detailed completed (O3) -> stop simulation
     actual_sim_insts = simulator.get_instruction_count()
     print(
         f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (detailed)."
     )
-    print(
-        f"{BOLD_GREEN}Success: All three-phases of simulation completed!{RESET}"
-    )
-    yield True  # exit simulation)
+    print(f"{BOLD_GREEN}Simulation phases completed.{RESET}")
+    simulation_completed = True
+    yield True
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -350,4 +384,9 @@ else:
     simulator.schedule_max_insts(args.warmup_insts)
 print(f"{BOLD_BLUE}Starting the simulation!{RESET}")
 simulator.run()
+if not simulation_completed:
+    raise RuntimeError(
+        "Simulation ended before the detailed instruction limit: "
+        f"{simulator.get_last_exit_event_cause()}"
+    )
 # --------------------------------------------------

@@ -2,9 +2,10 @@ import argparse
 import shlex
 from pathlib import Path
 
+import m5
 from gem5.components.boards.simple_board import SimpleBoard
-from gem5.components.cachehierarchies.classic.private_l1_private_l2_cache_hierarchy import (
-    PrivateL1PrivateL2CacheHierarchy,
+from gem5.components.cachehierarchies.classic.private_l1_private_l2_private_l3_cache_hierarchy import (
+    PrivateL1PrivateL2PrivateL3CacheHierarchy,
 )
 from gem5.components.memory.single_channel import SingleChannelDDR3_1600
 from gem5.components.processors.cpu_types import (
@@ -23,6 +24,7 @@ from gem5.resources.resource import (
 from gem5.simulate.exit_event import ExitEvent
 from gem5.simulate.simulator import Simulator
 from gem5.utils.requires import requires
+from m5.objects import *
 
 # Parse Command Line Arguments
 # --------------------------------------------------------------------------------------------------------------------
@@ -73,26 +75,35 @@ parser.add_argument(
     help="Clk freq of the board. Same as CPU freq in this case.",
 )
 parser.add_argument(
-    "--mem-size", type=str, default="8GiB", help="Size of DRAM"
+    "--mem-size", type=str, default="4GiB", help="Size of DRAM"
 )
 
 # Cache hierarchy
 parser.add_argument("--l1i-size", type=str, default="32KiB")
 parser.add_argument("--l1d-size", type=str, default="32KiB")
 parser.add_argument("--l2-size", type=str, default="256KiB")
-# Course cache extensions (defaults preserve the original hierarchy).
-parser.add_argument("--l1i-assoc", type=int, default=8)
-parser.add_argument("--l1i-tag-latency", type=int, default=1)
-parser.add_argument("--l1i-data-latency", type=int, default=1)
-parser.add_argument("--l1i-response-latency", type=int, default=1)
-parser.add_argument("--l1d-assoc", type=int, default=8)
-parser.add_argument("--l1d-tag-latency", type=int, default=1)
-parser.add_argument("--l1d-data-latency", type=int, default=1)
-parser.add_argument("--l1d-response-latency", type=int, default=1)
-parser.add_argument("--l2-assoc", type=int, default=4)
+parser.add_argument("--l3-size", type=str, default="1MiB")
+parser.add_argument("--l1i-assoc", type=int, default=4)
+parser.add_argument("--l1i-mshrs", type=int, default=32)
+parser.add_argument("--l1i-tag-latency", type=int, default=4)
+parser.add_argument("--l1i-data-latency", type=int, default=4)
+parser.add_argument("--l1i-response-latency", type=int, default=4)
+parser.add_argument("--l1d-assoc", type=int, default=4)
+parser.add_argument("--l1d-mshrs", type=int, default=32)
+parser.add_argument("--l1d-tag-latency", type=int, default=4)
+parser.add_argument("--l1d-data-latency", type=int, default=4)
+parser.add_argument("--l1d-response-latency", type=int, default=4)
+parser.add_argument("--l2-assoc", type=int, default=8)
+parser.add_argument("--l2-mshrs", type=int, default=64)
 parser.add_argument("--l2-tag-latency", type=int, default=10)
 parser.add_argument("--l2-data-latency", type=int, default=10)
-parser.add_argument("--l2-response-latency", type=int, default=1)
+parser.add_argument("--l2-response-latency", type=int, default=10)
+parser.add_argument("--l3-assoc", type=int, default=16)
+parser.add_argument("--l3-mshrs", type=int, default=64)
+parser.add_argument("--l3-tag-latency", type=int, default=20)
+parser.add_argument("--l3-data-latency", type=int, default=20)
+parser.add_argument("--l3-response-latency", type=int, default=20)
+parser.add_argument("--l3-replacement-policy", type=str, default="LRURP")
 parser.add_argument("--stdin-file", help="File supplied to benchmark stdin")
 parser.add_argument(
     "--library-path", help="Library path for the simulated binary"
@@ -120,13 +131,19 @@ RESET = "\033[0m"
 
 # === Memory Heirarchy ===
 # --------------------------------------------------
-cache_hierarchy = PrivateL1PrivateL2CacheHierarchy(
+cache_hierarchy = PrivateL1PrivateL2PrivateL3CacheHierarchy(
     l1i_size=args.l1i_size,
     l1d_size=args.l1d_size,
     l2_size=args.l2_size,
+    l3_size=args.l3_size,
     l1i_assoc=args.l1i_assoc,
     l1d_assoc=args.l1d_assoc,
     l2_assoc=args.l2_assoc,
+    l3_assoc=args.l3_assoc,
+    l1i_mshrs=args.l1i_mshrs,
+    l1d_mshrs=args.l1d_mshrs,
+    l2_mshrs=args.l2_mshrs,
+    l3_mshrs=args.l3_mshrs,
     l1i_tag_latency=args.l1i_tag_latency,
     l1i_data_latency=args.l1i_data_latency,
     l1i_response_latency=args.l1i_response_latency,
@@ -136,6 +153,10 @@ cache_hierarchy = PrivateL1PrivateL2CacheHierarchy(
     l2_tag_latency=args.l2_tag_latency,
     l2_data_latency=args.l2_data_latency,
     l2_response_latency=args.l2_response_latency,
+    l3_tag_latency=args.l3_tag_latency,
+    l3_data_latency=args.l3_data_latency,
+    l3_response_latency=args.l3_response_latency,
+    l3_replacement_policy=args.l3_replacement_policy,
 )
 memory = SingleChannelDDR3_1600(size=args.mem_size)
 # --------------------------------------------------
@@ -160,6 +181,20 @@ switchable_cores = {
         for i in range(args.num_cores)
     ],
 }
+o3 = switchable_cores["o3"][0].get_simobject()
+o3.fetchWidth = 4
+o3.decodeWidth = 4
+o3.issueWidth = 4
+o3.commitWidth = 4
+o3.instQueues = [IQUnit(numEntries=64)]
+o3.LQEntries = 32
+o3.SQEntries = 32
+o3.numROBEntries = 192
+o3.branchPred = BranchPredictor(
+    conditionalBranchPred=TAGE_SC_L_8KB(),
+    btb=SimpleBTB(numEntries=4096),
+    ras=ReturnAddrStack(numEntries=32),
+)
 if args.fastforward_insts > 0:
     starting_cores = "atomic"
 else:
@@ -243,6 +278,7 @@ def exit_event_handler():  # This function must be defined before defining the s
     core_type = processor.get_cores()[0].get_type()
     print(f"{BOLD_BLUE}Switched to {core_type} (detailed){RESET}")
     board.set_mem_mode(get_mem_mode(core_type))
+    m5.stats.reset()
     simulator.schedule_max_insts(args.detailed_insts)
     yield False  # continue simulation
 
