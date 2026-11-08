@@ -103,7 +103,7 @@ parser.add_argument("--l3-mshrs", type=int, default=64)
 parser.add_argument("--l3-tag-latency", type=int, default=20)
 parser.add_argument("--l3-data-latency", type=int, default=20)
 parser.add_argument("--l3-response-latency", type=int, default=20)
-
+parser.add_argument("--l3-replacement-policy", type=str, default="LRURP")
 parser.add_argument(
     "--mem-size", type=str, default="4GiB", help="Size of DRAM"
 )
@@ -164,6 +164,7 @@ cache_hierarchy = PrivateL1PrivateL2PrivateL3CacheHierarchy(
     l3_tag_latency=args.l3_tag_latency,
     l3_data_latency=args.l3_data_latency,
     l3_response_latency=args.l3_response_latency,
+    l3_replacement_policy=args.l3_replacement_policy,
 )
 memory = SingleChannelDDR3_1600(size=args.mem_size)
 # --------------------------------------------------
