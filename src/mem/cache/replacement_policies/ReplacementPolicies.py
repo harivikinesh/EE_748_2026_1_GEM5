@@ -78,6 +78,20 @@ class LRURP(BaseReplacementPolicy):
     cxx_class = "gem5::replacement_policy::LRU"
     cxx_header = "mem/cache/replacement_policies/lru_rp.hh"
 
+class LRU1RP(BaseReplacementPolicy):
+    type = "LRU1RP"
+    cxx_class = "gem5::replacement_policy::LRU1"
+    cxx_header = "mem/cache/replacement_policies/lru1_rp.hh"
+
+class LRUSLOWRP(BaseReplacementPolicy):
+    type = "LRUSLOWRP"
+    cxx_class = "gem5::replacement_policy::LRUSLOW"
+    cxx_header = "mem/cache/replacement_policies/lru_slow_rp.hh"
+
+class LRU1SLOWRP(BaseReplacementPolicy):
+    type = "LRU1SLOWRP"
+    cxx_class = "gem5::replacement_policy::LRU1SLOW"
+    cxx_header = "mem/cache/replacement_policies/lru1_slow_rp.hh"
 
 class BIPRP(LRURP):
     type = "BIPRP"

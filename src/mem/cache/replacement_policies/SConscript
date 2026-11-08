@@ -30,7 +30,7 @@ Import('*')
 
 SimObject('ReplacementPolicies.py', sim_objects=[
     'BaseReplacementPolicy', 'DuelingRP', 'FIFORP', 'SecondChanceRP',
-    'LFURP', 'LRURP', 'BIPRP', 'MRURP', 'RandomRP', 'BRRIPRP', 'SHiPRP',
+    'LFURP', 'LRURP', 'LRUSLOWRP', 'LRU1RP', 'LRU1SLOWRP', 'BIPRP', 'MRURP', 'RandomRP', 'BRRIPRP', 'SHiPRP',
     'SHiPMemRP', 'SHiPPCRP', 'TreePLRURP', 'WeightedLRURP'])
 
 Source('bip_rp.cc')
@@ -39,6 +39,9 @@ Source('dueling_rp.cc')
 Source('fifo_rp.cc')
 Source('lfu_rp.cc')
 Source('lru_rp.cc')
+Source('lru_slow_rp.cc')
+Source('lru1_rp.cc')
+Source('lru1_slow_rp.cc')
 Source('mru_rp.cc')
 Source('random_rp.cc')
 Source('second_chance_rp.cc')
@@ -53,6 +56,9 @@ GTest('fifo_rp.test', 'fifo_rp.cc', 'fifo_rp.test.cc',
     with_tag('gem5 simobject'))
 GTest('lfu_rp.test', 'lfu_rp.cc', 'lfu_rp.test.cc', with_tag('gem5 simobject'))
 GTest('lru_rp.test', 'lru_rp.cc', 'lru_rp.test.cc', with_tag('gem5 simobject'))
+GTest('lru_slow_rp.test', 'lru_slow_rp.cc', 'lru_slow_rp.test.cc', with_tag('gem5 simobject'))
+GTest('lru1_rp.test', 'lru1_rp.cc', 'lru1_rp.test.cc', with_tag('gem5 simobject'))
+GTest('lru1_slow_rp.test', 'lru1_slow_rp.cc', 'lru1_slow_rp.test.cc', with_tag('gem5 simobject'))
 GTest('mru_rp.test', 'mru_rp.cc', 'mru_rp.test.cc', with_tag('gem5 simobject'))
 GTest('second_chance_rp.test', 'fifo_rp.cc', 'second_chance_rp.cc',
     'second_chance_rp.test.cc', with_tag('gem5 simobject'))
