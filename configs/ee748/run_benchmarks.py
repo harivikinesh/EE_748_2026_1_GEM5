@@ -14,38 +14,36 @@ from datetime import (
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+FAST_FORWARD_THRESHOLD = 10_000_000
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("benchmarks", nargs="*")
 parser.add_argument("--jobs", type=int, default=1)
-parser.add_argument("--mode", choices=["atomic", "kvm"], default="atomic")
 parser.add_argument(
     "--benchmark-root", type=Path, default=REPO.parent / "benchmarks/CPU2006"
 )
 parser.add_argument(
     "--output-root", type=Path, default=REPO.parent / "gem5_out/baseline"
 )
-parser.add_argument("--warmup-insts", type=int, default=200_000_000)
 parser.add_argument("--detailed-insts", type=int, default=50_000_000)
+parser.add_argument("--l3-replacement-policy", default="LRURP")
 parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
-if min(args.jobs, args.warmup_insts, args.detailed_insts) < 1:
-    parser.error(
-        "jobs, warmup and detailed instruction counts must be positive"
-    )
+if min(args.jobs, args.detailed_insts) < 1:
+    parser.error("jobs and detailed instruction counts must be positive")
 root = args.benchmark_root.resolve()
 output = args.output_root.resolve()
-# Replace each None with the instruction count derived from its SimPoints.
-# None deliberately prevents launching with an unanswered assignment value.
+
+# Folder, executable, fast-forward position, and O3 start position.
 specs = {
-    "astar": ("473.astar", "astar", 10000005),
-    # "bzip2": ("401.bzip2", "bzip2", None),
-    # "hmmer": ("456.hmmer", "hmmer", None),
-    # "lbm": ("470.lbm", "lbm", None),
-    # "mcf": ("429.mcf", "mcf", None),
-    # "milc": ("433.milc", "milc", None),
-    # "namd": ("444.namd", "namd", None),
-    # "sphinx": ("482.sphinx3", "sphinx_livepretend", None),
-    # "gamess": ("416.gamess", "gamess", None),
+    "astar": ("473.astar", "astar", 0, 181_000_000),
+    "bzip2": ("401.bzip2", "bzip2", 0, 55_000_000),
+    "hmmer": ("456.hmmer", "hmmer", 0, 16_000_000),
+    "lbm": ("470.lbm", "lbm", 0, 93_000_000),
+    "mcf": ("429.mcf", "mcf", 106000000, 306_000_000),
+    "milc": ("433.milc", "milc", 0, 8_000_000),
+    "namd": ("444.namd", "namd", 1_446_000_000, 1_646_000_000),
+    "sphinx": ("482.sphinx3", "sphinx_livepretend", 0, 0),
+    "gamess": ("416.gamess", "gamess", 234_000_000, 434_000_000),
 }
 selected = args.benchmarks or list(specs)
 if len(set(selected)) != len(selected):
@@ -53,21 +51,24 @@ if len(set(selected)) != len(selected):
 if set(selected) - specs.keys():
     parser.error("Unknown benchmark; choose: " + ", ".join(specs))
 for name in selected:
-    count = specs[name][2]
-    if type(count) is not int or count < 0:
+    fastforward, detailed_start = specs[name][2:]
+    if (
+        type(fastforward) is not int
+        or type(detailed_start) is not int
+        or fastforward < 0
+        or detailed_start <= 0
+        or fastforward >= detailed_start
+    ):
         parser.error(
-            f"{name}: replace None in run_benchmarks.py with your "
-            "nonnegative integer fast-forward count derived from SimPoints"
-        )
-    if args.mode == "kvm" and 0 < count <= 10_000_000:
-        parser.error(
-            f"{name}: positive KVM fast-forward counts must exceed "
-            "10,000,000; consult the TAs or use --mode atomic"
+            f"{name}: expected 0 <= fast-forward position < O3 start position"
         )
 
 
 def run(name):
-    folder, executable, fastforward = specs[name]
+    folder, executable, fastforward, detailed_start = specs[name]
+    if fastforward <= FAST_FORWARD_THRESHOLD:
+        fastforward = 0
+    warmup = detailed_start - fastforward
     bench = root / folder
     ref = bench / "data/ref/input"
     out = output / name
@@ -107,11 +108,7 @@ def run(name):
         cwd = bench / "build/build_base_gcc44-64bit.0000"
         inputs = ["ctlfile", ".", "args.an4"]
     binary = bench / f"exe/{executable}_base.gcc44-64bit"
-    config = (
-        REPO
-        / "configs/ee748"
-        / ("se_kvm_lru.py" if args.mode == "kvm" else "se.py")
-    )
+    config = REPO / "configs/ee748/se_run.py"
     command = [
         str(REPO / "build/X86/gem5.opt"),
         "-d",
@@ -121,9 +118,11 @@ def run(name):
         "--fastforward-insts",
         str(fastforward),
         "--warmup-insts",
-        str(args.warmup_insts),
+        str(warmup),
         "--detailed-insts",
         str(args.detailed_insts),
+        "--l3-replacement-policy",
+        args.l3_replacement_policy,
         "--binary",
         str(binary),
     ]
@@ -155,7 +154,7 @@ def run(name):
     if not binary.is_file() or not Path(command[0]).is_file():
         print(f"{name}: missing gem5 binary or benchmark: {binary}")
         return 1
-    print(f"{name}: starting ({args.mode}); logs in {out}", flush=True)
+    print(f"{name}: starting; logs in {out}", flush=True)
     out.mkdir(parents=True)
     if name == "gamess":
         # GAMESS resolves its input and scratch files against its working dir.
@@ -211,7 +210,7 @@ finally:
         "finished_at_utc": datetime.now(timezone.utc).isoformat(),
         "elapsed_seconds": round(elapsed, 3),
         "jobs": args.jobs,
-        "mode": args.mode,
+        "mode": "auto-by-fastforward",
         "benchmarks": selected,
         "exit_codes": dict(zip(selected, statuses)),
         "batch_exit_code": exit_code,
