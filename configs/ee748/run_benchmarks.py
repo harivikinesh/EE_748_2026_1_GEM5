@@ -56,11 +56,12 @@ for name in selected:
         type(fastforward) is not int
         or type(detailed_start) is not int
         or fastforward < 0
-        or detailed_start <= 0
-        or fastforward >= detailed_start
+        or detailed_start < 0
+        or fastforward > detailed_start
+        or (fastforward > 0 and fastforward == detailed_start)
     ):
         parser.error(
-            f"{name}: expected 0 <= fast-forward position < O3 start position"
+            f"{name}: expected 0 <= fast-forward <= O3 start (equal only when both 0)"
         )
 
 

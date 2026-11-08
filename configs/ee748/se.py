@@ -111,11 +111,15 @@ parser.add_argument(
 args = parser.parse_args()
 if (
     args.fastforward_insts < 0
-    or min(args.warmup_insts, args.detailed_insts) <= 0
+    or args.warmup_insts < 0
+    or args.detailed_insts <= 0
+    or (args.fastforward_insts > 0 and args.warmup_insts == 0)
 ):
     parser.error(
-        "Fast-forward must be nonnegative; warmup/detail must be positive"
+        "Fast-forward/warmup must be nonnegative, detail positive, "
+        "and warmup positive when fast-forwarding"
     )
+direct_o3 = args.fastforward_insts == 0 and args.warmup_insts == 0
 if args.num_cores < 1:
     parser.error("--num-cores must be positive")
 if args.input_file and args.inputs:
@@ -197,6 +201,8 @@ o3.branchPred = BranchPredictor(
 )
 if args.fastforward_insts > 0:
     starting_cores = "atomic"
+elif direct_o3:
+    starting_cores = "o3"
 else:
     starting_cores = "timing"
 processor = SwitchableProcessor(
@@ -269,18 +275,19 @@ def exit_event_handler():  # This function must be defined before defining the s
         simulator.schedule_max_insts(args.warmup_insts)
         yield False  # continue simulation
 
-    # 2) Warmup completed (TIMING)
-    actual_sim_insts = simulator.get_instruction_count()
-    print(
-        f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (warmup).{RESET}"
-    )
-    processor.switch_to_processor("o3")
-    core_type = processor.get_cores()[0].get_type()
-    print(f"{BOLD_BLUE}Switched to {core_type} (detailed){RESET}")
-    board.set_mem_mode(get_mem_mode(core_type))
-    m5.stats.reset()
-    simulator.schedule_max_insts(args.detailed_insts)
-    yield False  # continue simulation
+    # 2) Warmup completed (TIMING); skipped when starting directly on O3
+    if not direct_o3:
+        actual_sim_insts = simulator.get_instruction_count()
+        print(
+            f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (warmup).{RESET}"
+        )
+        processor.switch_to_processor("o3")
+        core_type = processor.get_cores()[0].get_type()
+        print(f"{BOLD_BLUE}Switched to {core_type} (detailed){RESET}")
+        board.set_mem_mode(get_mem_mode(core_type))
+        m5.stats.reset()
+        simulator.schedule_max_insts(args.detailed_insts)
+        yield False  # continue simulation
 
     # 3) Detailed completed (O3) -> stop simulation
     actual_sim_insts = simulator.get_instruction_count()
@@ -311,6 +318,8 @@ core_type = processor.get_cores()[0].get_type()
 board.set_mem_mode(get_mem_mode(core_type))
 if args.fastforward_insts > 0:
     simulator.schedule_max_insts(args.fastforward_insts)
+elif direct_o3:
+    simulator.schedule_max_insts(args.detailed_insts)
 else:
     simulator.schedule_max_insts(args.warmup_insts)
 print(f"{BOLD_BLUE}Starting the simulation!{RESET}")
