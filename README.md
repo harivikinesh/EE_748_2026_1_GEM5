@@ -243,6 +243,8 @@ cd /EE_748_gem5/gem5
 bash configs/ee748/run_multiple_parallel.sh --output-root ../gem5_out/baseline-kvm
 ```
 
+> ***Note:** Refer to `./simulation.md` file for our assignment setup.*
+
 The script runs all nine workloads using your fast-forward counts, then
 200 million warmup and 50 million detailed instructions. It defaults to KVM
 and **one fewer concurrent
@@ -318,7 +320,6 @@ records are in [MAINTAINING.md](docs/ee748/MAINTAINING.md).
 [PROVENANCE.md](docs/ee748/PROVENANCE.md) records the source history. Upstream
 licenses remain in [LICENSE](LICENSE), and the original project overview is in
 [UPSTREAM_README.md](docs/ee748/UPSTREAM_README.md).
-
 
 The provided scripts are starting points. Configure and verify the system
 required by each assignment; their defaults do not implement Assignment 1's
