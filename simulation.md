@@ -21,6 +21,25 @@ This md files list the instructions to run the simulation for the course work EE
 
 The above will run all the benchmarks parallely in singleshot considering the simpoints that are set in the `config/ee748/run_benchmarks.py` file.
 
+The wrapper defaults to `LRURP` when called without arguments.
+To select a policy or pass other options, supply the policy first. From
+`gem5/configs/ee748/`:
+
+```sh
+# Run all benchmarks with a different L3 policy.
+./run_multiple_parallel.sh LRUSLOWRP \
+    --output-root ../../../gem5_out/lru_slow
+
+# Run selected benchmarks and preview the commands without running them.
+./run_multiple_parallel.sh LRU1RP \
+    --output-root ../../../gem5_out/lru1 --dry-run astar mcf
+```
+
+Remove `--dry-run` to execute the selected benchmarks. Supported policy names
+are `LRURP`, `LRUSLOWRP`, `LRU1RP`, and `LRU1SLOWRP`. Use a fresh output root
+for each batch; results include each benchmark's `run.log`, `stats.log`, and
+`exit-code.txt`.
+
 1. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
 
 2. Run the `plot.py` script to plot the outputs from the benchmarks.
