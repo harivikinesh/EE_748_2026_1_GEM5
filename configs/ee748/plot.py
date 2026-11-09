@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Plot O3 IPC and L3 MPKI/MPKA for an experiment's results."""
+"""Plot and export O3 IPC and L3 MPKI/MPKA for an experiment."""
 
 import argparse
+import csv
 import math
 import sys
 from pathlib import Path
@@ -153,6 +154,25 @@ def main():
         fig.savefig(output, dpi=150)
         plt.close(fig)
         print(f"Saved plot to {output}")
+
+    csv_output = OUTPUT_DIR / f"{args.results}_metrics.csv"
+    benchmarks = sorted(
+        set().union(*(values.keys() for values in metrics.values()))
+    )
+    with csv_output.open("w", newline="") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(["benchmark", *metrics])
+        for benchmark in benchmarks:
+            writer.writerow(
+                [
+                    benchmark,
+                    *(
+                        values.get(benchmark, "")
+                        for values in metrics.values()
+                    ),
+                ]
+            )
+    print(f"Saved metrics to {csv_output}")
 
     if not all(metrics.values()):
         parser.exit(
