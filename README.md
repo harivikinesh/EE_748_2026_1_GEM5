@@ -243,7 +243,7 @@ cd /EE_748_gem5/gem5
 bash configs/ee748/run_multiple_parallel.sh --output-root ../gem5_out/baseline-kvm
 ```
 
-> ***Note:** Refer to `./simulation.md` file for our assignment setup.*
+> ***Note:** Refer to [simulation.md](./simulation.md) file for our assignment setup. Also, check [testing.md](./TESTING.md) file to understand testing infrastructure.*
 
 The script runs all nine workloads using your fast-forward counts, then
 200 million warmup and 50 million detailed instructions. It defaults to KVM
