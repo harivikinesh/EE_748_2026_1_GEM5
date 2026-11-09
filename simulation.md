@@ -19,9 +19,11 @@ This md files list the instructions to run the simulation for the course work EE
     ./run_multiple_parallel.sh
     ```
 
-3. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
+The above will run all the benchmarks parallely in singleshot considering the simpoints that are set in the `config/ee748/run_benchmarks.py` file.
 
-4. Run the `plot.py` script to plot the outputs from the benchmarks.
+1. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
+
+2. Run the `plot.py` script to plot the outputs from the benchmarks.
 
     ```
     cd gem5/

@@ -3,9 +3,10 @@ tests before submitting a patch is *incredibly important* so unexpected bugs
 don't creep into gem5.
 
 gem5's testing infrastructure has the following goals:
- * Simple for *all* users to run
- * Fast execution in the simple case
- * High coverage of gem5 code
+
+* Simple for *all* users to run
+* Fast execution in the simple case
+* High coverage of gem5 code
 
 ## Running the CPP unit tests
 
@@ -19,7 +20,7 @@ scons build/ALL/unittests.opt
 ```
 
 All unit tests should be run prior to creating a pull request at
-https://github.com/gem5/gem5/pulls/
+<https://github.com/gem5/gem5/pulls/>
 
 To compile and run just one set of tests (e.g. those declared within
 `src/base/bitunion.test.cc`):
@@ -40,6 +41,27 @@ To run a specific test function (e.g., BitUnionData.NormalBitfield):
 ```shell
 ./build/ALL/base/bitunion.test.opt --gtest_filter=BitUnionData.NormalBitfield
 ```
+
+For example, `src/mem/cache/replacement_policies/lru_rp.test.cc` tests
+the standard LRU replacement policy, including victim selection, invalidation,
+reset, and touch behavior. Build the `.test.opt` executable rather than
+targeting the `.test.cc` source file:
+
+```shell
+scons build/ALL/mem/cache/replacement_policies/lru_rp.test.opt -j 8
+./build/ALL/mem/cache/replacement_policies/lru_rp.test.opt
+```
+
+Results appear in the terminal with `[ OK ]` or `[ FAILED ]` for each test.
+To list the tests or run one:
+
+```shell
+./build/ALL/mem/cache/replacement_policies/lru_rp.test.opt --gtest_list_tests
+./build/ALL/mem/cache/replacement_policies/lru_rp.test.opt \
+    --gtest_filter=LRURPTestF.InstantiatedEntry
+```
+
+Other replacement policies require their own test files and SCons targets.
 
 ## Running the Python unit tests
 
@@ -82,7 +104,7 @@ cd tests
 ```
 
 The above is the *minumum* you should run before posting a pull request to
-https://github.com/gem5/gem5/pulls/
+<https://github.com/gem5/gem5/pulls/>
 
 ## Running tests from multiple directories
 
