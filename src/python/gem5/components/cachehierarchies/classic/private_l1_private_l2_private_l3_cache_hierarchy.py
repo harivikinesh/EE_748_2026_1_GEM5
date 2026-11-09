@@ -38,6 +38,7 @@
 
 from typing import Optional
 
+import m5.objects
 from m5.objects import *
 from m5.params import Port
 
@@ -45,18 +46,27 @@ from ....isas import ISA
 from ....utils.override import *
 from ...boards.abstract_board import AbstractBoard
 from ..abstract_cache_hierarchy import AbstractCacheHierarchy
-from ..abstract_three_level_cache_hierarchy import AbstractThreeLevelCacheHierarchy
+from ..abstract_three_level_cache_hierarchy import (
+    AbstractThreeLevelCacheHierarchy,
+)
 from .abstract_classic_cache_hierarchy import AbstractClassicCacheHierarchy
 from .caches.l1dcache import L1DCache
 from .caches.l1icache import L1ICache
 from .caches.l2cache import L2Cache
 
-_L3_POLICIES = {
-    "LRURP": LRURP,
-    "LRUSLOWRP": LRUSLOWRP,
-    "LRU1RP": LRU1RP,
-    "LRU1SLOWRP": LRU1SLOWRP,
-}
+
+def _get_l3_replacement_policy(name: str):
+    policy = getattr(m5.objects, name, None)
+    try:
+        valid = (
+            issubclass(policy, BaseReplacementPolicy) and not policy.abstract
+        )
+    except (TypeError, AttributeError):
+        valid = False
+    if not valid:
+        raise ValueError(f"Unknown or abstract L3 replacement policy: {name}")
+    return policy
+
 
 class PrivateL1PrivateL2PrivateL3CacheHierarchy(
     AbstractClassicCacheHierarchy, AbstractThreeLevelCacheHierarchy
@@ -108,7 +118,7 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
         l1d_mshrs: int = 32,
         l2_mshrs: int = 64,
         l3_mshrs: int = 64,
-        l3_replacement_policy: str = "LRURP"
+        l3_replacement_policy: str = "LRURP",
     ) -> None:
         """
         :param l1d_size: The size of the L1 Data Cache (e.g., "32KiB").
@@ -152,9 +162,9 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
         self._l1d_mshrs = l1d_mshrs
         self._l2_mshrs = l2_mshrs
         self._l3_mshrs = l3_mshrs
-        if l3_replacement_policy not in _L3_POLICIES:
-            raise ValueError(f"Unknown L3 Policy: {l3_replacement_policy}")
-        self._l3_replacement_policy = l3_replacement_policy
+        self._l3_replacement_policy = _get_l3_replacement_policy(
+            l3_replacement_policy
+        )
         self.membus = membus if membus else self._get_default_membus()
 
     @overrides(AbstractClassicCacheHierarchy)
@@ -190,8 +200,8 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
                     response_latency=self._l3_response_latency,
                     mshrs=self._l3_mshrs,
                     tgts_per_mshr=50,
-                    replacement_policy=_L3_POLICIES[self._l3_replacement_policy](),
-                )
+                    replacement_policy=self._l3_replacement_policy(),
+                ),
             )
             l2_node = l3_node.add_child(
                 f"l2-cache-{i}",
