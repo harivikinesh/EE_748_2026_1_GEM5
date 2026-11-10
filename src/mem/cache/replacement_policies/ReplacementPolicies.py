@@ -97,6 +97,7 @@ class LRU1SLOWRP(BaseReplacementPolicy):
     type = "LRU1SLOWRP"
     cxx_class = "gem5::replacement_policy::LRU1SLOW"
     cxx_header = "mem/cache/replacement_policies/lru1_slow_rp.hh"
+    num_ways = Param.Unsigned(Parent.assoc, "Number of ways in each set")
 
 
 class BIPRP(LRURP):
