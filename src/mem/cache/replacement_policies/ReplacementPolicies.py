@@ -83,6 +83,7 @@ class LRU1RP(BaseReplacementPolicy):
     type = "LRU1RP"
     cxx_class = "gem5::replacement_policy::LRU1"
     cxx_header = "mem/cache/replacement_policies/lru1_rp.hh"
+    num_ways = Param.Unsigned(Parent.assoc, "Number of ways in each set")
 
 
 class LRUSLOWRP(BaseReplacementPolicy):
