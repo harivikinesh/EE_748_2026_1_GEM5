@@ -48,3 +48,19 @@ for each batch; results include each benchmark's `run.log`, `stats.log`, and
     cd gem5/
     python3 configs/ee748/plot.py
     ```
+
+### Benchmark Notes
+
+From google
+
+| Benchmark | Suite | What it does |
+| --- | --- | --- |
+| astar | INT | A* path-finding on 2D maps and graphs |
+| bzip2 | INT | Burrows-Wheeler compression |
+| mcf | INT | Network simplex on a large graph |
+| hmmer | INT | Hidden-Markov-model protein search |
+| milc | FP | Lattice QCD, 4D grid sweeps |
+| lbm | FP | Lattice-Boltzmann fluid dynamics |
+| namd | FP | Molecular dynamics |
+| gamess | FP | Quantum chemistry |
+| sphinx3 | FP | Speech recognition (Gaussian scoring) |
