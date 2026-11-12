@@ -25,6 +25,9 @@ parser.add_argument(
     "--output-root", type=Path, default=REPO.parent / "gem5_out/baseline"
 )
 parser.add_argument("--detailed-insts", type=int, default=50_000_000)
+parser.add_argument("--l1i-replacement-policy")
+parser.add_argument("--l1d-replacement-policy")
+parser.add_argument("--l2-replacement-policy")
 parser.add_argument("--l3-replacement-policy", default="LRURP")
 parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
@@ -127,6 +130,10 @@ def run(name):
         "--binary",
         str(binary),
     ]
+    for level in ("l1i", "l1d", "l2"):
+        policy = getattr(args, f"{level}_replacement_policy")
+        if policy is not None:
+            command += [f"--{level}-replacement-policy", policy]
     if name == "gamess":
         library = REPO.parent / "legacy-runtime/usr/lib/x86_64-linux-gnu"
         if not args.dry_run and not (library / "libgfortran.so.3").is_file():
@@ -219,4 +226,3 @@ finally:
     timing_path.write_text(json.dumps(record, indent=2) + "\n")
     print(f"Batch wall time: {elapsed:.1f} seconds; {timing_path}", flush=True)
 raise SystemExit(exit_code)
-
