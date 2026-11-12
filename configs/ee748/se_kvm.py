@@ -3,6 +3,8 @@ import shlex
 from pathlib import Path
 
 import m5
+from m5.objects import *
+
 from gem5.components.boards.simple_board import SimpleBoard
 from gem5.components.cachehierarchies.classic.private_l1_private_l2_private_l3_cache_hierarchy import (
     PrivateL1PrivateL2PrivateL3CacheHierarchy,
@@ -24,7 +26,6 @@ from gem5.resources.resource import (
 from gem5.simulate.exit_event import ExitEvent
 from gem5.simulate.simulator import Simulator
 from gem5.utils.requires import requires
-from m5.objects import *
 
 # Parse Command Line Arguments
 # --------------------------------------------------------------------------------------------------------------------
@@ -104,6 +105,9 @@ parser.add_argument("--l3-mshrs", type=int, default=64)
 parser.add_argument("--l3-tag-latency", type=int, default=20)
 parser.add_argument("--l3-data-latency", type=int, default=20)
 parser.add_argument("--l3-response-latency", type=int, default=20)
+parser.add_argument("--l1i-replacement-policy", type=str, default="LRURP")
+parser.add_argument("--l1d-replacement-policy", type=str, default="LRURP")
+parser.add_argument("--l2-replacement-policy", type=str, default="LRURP")
 parser.add_argument("--l3-replacement-policy", type=str, default="LRURP")
 parser.add_argument(
     "--mem-size", type=str, default="4GiB", help="Size of DRAM"
@@ -163,6 +167,9 @@ cache_hierarchy = PrivateL1PrivateL2PrivateL3CacheHierarchy(
     l3_tag_latency=args.l3_tag_latency,
     l3_data_latency=args.l3_data_latency,
     l3_response_latency=args.l3_response_latency,
+    l1i_replacement_policy=args.l1i_replacement_policy,
+    l1d_replacement_policy=args.l1d_replacement_policy,
+    l2_replacement_policy=args.l2_replacement_policy,
     l3_replacement_policy=args.l3_replacement_policy,
 )
 memory = SingleChannelDDR3_1600(size=args.mem_size)
@@ -297,9 +304,7 @@ def exit_event_handler():
 
     if args.fastforward_insts > 0:
         actual_sim_insts = simulator.get_instruction_count()
-        overshoot_insts = (
-            actual_sim_insts - adjusted_atomic_fastforward_limit
-        )
+        overshoot_insts = actual_sim_insts - adjusted_atomic_fastforward_limit
         print(
             f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (fast-forward-2)."
         )

@@ -55,7 +55,7 @@ from .caches.l1icache import L1ICache
 from .caches.l2cache import L2Cache
 
 
-def _get_l3_replacement_policy(name: str):
+def _get_replacement_policy(name: str, level: str):
     policy = getattr(m5.objects, name, None)
     try:
         valid = (
@@ -64,7 +64,9 @@ def _get_l3_replacement_policy(name: str):
     except (TypeError, AttributeError):
         valid = False
     if not valid:
-        raise ValueError(f"Unknown or abstract L3 replacement policy: {name}")
+        raise ValueError(
+            f"Unknown or abstract {level} replacement policy: {name}"
+        )
     return policy
 
 
@@ -119,6 +121,9 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
         l2_mshrs: int = 64,
         l3_mshrs: int = 64,
         l3_replacement_policy: str = "LRURP",
+        l1i_replacement_policy: str | None = None,
+        l1d_replacement_policy: str | None = None,
+        l2_replacement_policy: str | None = None,
     ) -> None:
         """
         :param l1d_size: The size of the L1 Data Cache (e.g., "32KiB").
@@ -132,6 +137,12 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
         :param membus: The memory bus. This parameter is optional parameter and
                        will default to a 64 bit width SystemXBar is not
                        specified.
+
+        :param l1i_replacement_policy: L1 instruction replacement policy.
+        :param l1d_replacement_policy: L1 data replacement policy.
+        :param l2_replacement_policy: L2 replacement policy. Unset L1/L2
+                                      policies use the cache defaults.
+        :param l3_replacement_policy: L3 replacement policy.
         """
 
         AbstractClassicCacheHierarchy.__init__(self=self)
@@ -162,8 +173,23 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
         self._l1d_mshrs = l1d_mshrs
         self._l2_mshrs = l2_mshrs
         self._l3_mshrs = l3_mshrs
-        self._l3_replacement_policy = _get_l3_replacement_policy(
-            l3_replacement_policy
+        self._l1i_replacement_policy = (
+            _get_replacement_policy(l1i_replacement_policy, "L1I")
+            if l1i_replacement_policy is not None
+            else None
+        )
+        self._l1d_replacement_policy = (
+            _get_replacement_policy(l1d_replacement_policy, "L1D")
+            if l1d_replacement_policy is not None
+            else None
+        )
+        self._l2_replacement_policy = (
+            _get_replacement_policy(l2_replacement_policy, "L2")
+            if l2_replacement_policy is not None
+            else None
+        )
+        self._l3_replacement_policy = _get_replacement_policy(
+            l3_replacement_policy, "L3"
         )
         self.membus = membus if membus else self._get_default_membus()
 
@@ -236,6 +262,19 @@ class PrivateL1PrivateL2PrivateL3CacheHierarchy(
                     mshrs=self._l1d_mshrs,
                 ),
             )
+
+            if self._l2_replacement_policy is not None:
+                l2_node.cache.replacement_policy = (
+                    self._l2_replacement_policy()
+                )
+            if self._l1i_replacement_policy is not None:
+                l1i_node.cache.replacement_policy = (
+                    self._l1i_replacement_policy()
+                )
+            if self._l1d_replacement_policy is not None:
+                l1d_node.cache.replacement_policy = (
+                    self._l1d_replacement_policy()
+                )
 
             self.l3buses[i].mem_side_ports = l3_node.cache.cpu_side
             self.membus.cpu_side_ports = l3_node.cache.mem_side

@@ -40,6 +40,22 @@ are `LRURP`, `LRUSLOWRP`, `LRU1RP`, and `LRU1SLOWRP`. Use a fresh output root
 for each batch; results include each benchmark's `run.log`, `stats.log`, and
 `exit-code.txt`.
 
+L1 instruction, L1 data, and L2 replacement policies can be selected
+independently in either SE configuration or through the batch wrapper:
+
+```sh
+./run_multiple_parallel.sh LRURP \
+    --l1i-replacement-policy LRURP \
+    --l1d-replacement-policy LRUSLOWRP \
+    --l2-replacement-policy LRU1RP \
+    --output-root ../../../gem5_out/cache_policies --dry-run astar mcf
+```
+
+Omitted L1/L2 options retain the cache defaults (currently `LRURP`); the
+first wrapper argument selects L3. Policy names must be concrete gem5
+replacement policies; some require additional parameters and cannot be
+configured by name alone.
+
 1. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
 
 2. Run the `plot.py` script to plot the outputs from the benchmarks.
