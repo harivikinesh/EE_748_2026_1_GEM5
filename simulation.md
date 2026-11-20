@@ -21,17 +21,17 @@ This md files list the instructions to run the simulation for the course work EE
 
 The above will run all the benchmarks parallely in singleshot considering the simpoints that are set in the `config/ee748/run_benchmarks.py` file.
 
-The wrapper defaults to `LRURP` when called without arguments.
-To select a policy or pass other options, supply the policy first. From
+The wrapper accepts up to four positional policies, in the order **L1I, L1D,
+L2, L3**. Any omitted trailing policies default to `LRURP`. From
 `gem5/configs/ee748/`:
 
 ```sh
 # Run all benchmarks with a different L3 policy.
-./run_multiple_parallel.sh LRUSLOWRP \
+./run_multiple_parallel.sh LRURP LRURP LRURP LRUSLOWRP \
     --output-root ../../../gem5_out/lru_slow
 
 # Run selected benchmarks and preview the commands without running them.
-./run_multiple_parallel.sh LRU1RP \
+./run_multiple_parallel.sh LRURP LRURP LRURP LRU1RP \
     --output-root ../../../gem5_out/lru1 --dry-run astar mcf
 ```
 
@@ -51,10 +51,11 @@ independently in either SE configuration or through the batch wrapper:
     --output-root ../../../gem5_out/cache_policies --dry-run astar mcf
 ```
 
-Omitted L1/L2 options retain the cache defaults (currently `LRURP`); the
-first wrapper argument selects L3. Policy names must be concrete gem5
-replacement policies; some require additional parameters and cannot be
-configured by name alone.
+Named policy options override positional values. Put benchmark names after an
+option (such as `--dry-run`) or after all four policy arguments, so they are
+not mistaken for policy names. A single positional policy now selects L1I,
+not L3. Policy names must be concrete gem5 replacement policies; some require
+additional parameters and cannot be configured by name alone.
 
 1. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
 
