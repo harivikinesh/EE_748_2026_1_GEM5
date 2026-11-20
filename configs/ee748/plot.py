@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot and export O3 IPC and L3 MPKI/MPKA for an experiment."""
+"""Plot and export O3 IPC, L3 MPKI/MPKA, and cache hit rates."""
 
 import argparse
 import csv
@@ -13,6 +13,10 @@ IPC_STAT = "board.processor.o3.core.ipc"
 INST_STAT = "board.processor.o3.core.commitStats0.numInsts"
 L3_STAT = "board.cache_hierarchy.l3-cache-0"
 REQUESTORS = ("processor.o3.core.inst", "processor.o3.core.data")
+CACHE_STATS = {
+    level: f"board.cache_hierarchy.{level}-cache-0"
+    for level in ("l1i", "l1d", "l2", "l3")
+}
 OUTPUT_DIR = Path(__file__).resolve().parent / "results"
 
 
@@ -68,9 +72,28 @@ def l3_counts(stats):
     return miss_count, access_count
 
 
+def cache_hit_rate(stats, level):
+    cache = CACHE_STATS[level]
+    hits = [f"{cache}.overallHits::{name}" for name in REQUESTORS]
+    accesses = [f"{cache}.overallAccesses::{name}" for name in REQUESTORS]
+    if not any(name in stats for name in accesses):
+        raise ValueError(f"no O3 {level.upper()} access statistics found")
+    hit_count = sum(stat_value(stats, name) for name in hits if name in stats)
+    access_count = sum(
+        stat_value(stats, name) for name in accesses if name in stats
+    )
+    if access_count == 0:
+        raise ValueError(f"O3 {level.upper()} access count is zero")
+    if hit_count > access_count:
+        raise ValueError(f"{level.upper()} hits exceed accesses")
+    return 100 * hit_count / access_count
+
+
 def calculate_metric(stats, metric):
     if metric == "ipc":
         return stat_value(stats, IPC_STAT)
+    if metric.endswith("_hit_rate"):
+        return cache_hit_rate(stats, metric.removesuffix("_hit_rate"))
     misses, accesses = l3_counts(stats)
     if metric == "mpki":
         instructions = stat_value(stats, INST_STAT)
@@ -100,7 +123,18 @@ def main():
     if not experiment.is_dir():
         parser.error(f"experiment directory not found: {experiment}")
 
-    metrics = {"ipc": {}, "mpki": {}, "mpka": {}}
+    metrics = {
+        metric: {}
+        for metric in (
+            "ipc",
+            "mpki",
+            "mpka",
+            "l1i_hit_rate",
+            "l1d_hit_rate",
+            "l2_hit_rate",
+            "l3_hit_rate",
+        )
+    }
     for benchmark in sorted(experiment.iterdir()):
         if not benchmark.is_dir():
             continue
@@ -136,6 +170,10 @@ def main():
         "ipc": "O3 core IPC",
         "mpki": "L3 misses per 1,000 committed instructions",
         "mpka": "L3 misses per 1,000 O3 L3 accesses",
+        "l1i_hit_rate": "L1I overall hit rate for O3 requests (%)",
+        "l1d_hit_rate": "L1D overall hit rate for O3 requests (%)",
+        "l2_hit_rate": "L2 overall hit rate for O3 requests (%)",
+        "l3_hit_rate": "L3 overall hit rate for O3 requests (%)",
     }
     for metric, values in metrics.items():
         if not values:
@@ -147,6 +185,8 @@ def main():
         ax.bar(list(values), list(values.values()))
         ax.set_xlabel("Benchmark")
         ax.set_ylabel(labels[metric])
+        if metric.endswith("_hit_rate"):
+            ax.set_ylim(0, 100)
         ax.set_title(f"{labels[metric]}: {args.results}")
         ax.tick_params(axis="x", labelrotation=45)
         fig.tight_layout()
