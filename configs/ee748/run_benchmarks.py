@@ -28,7 +28,6 @@ parser.add_argument("--detailed-insts", type=int, default=50_000_000)
 parser.add_argument("--l1i-replacement-policy")
 parser.add_argument("--l1d-replacement-policy")
 parser.add_argument("--l2-replacement-policy")
-parser.add_argument("--l3-replacement-policy", default="LRURP")
 parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
 if min(args.jobs, args.detailed_insts) < 1:
@@ -125,8 +124,6 @@ def run(name):
         str(warmup),
         "--detailed-insts",
         str(args.detailed_insts),
-        "--l3-replacement-policy",
-        args.l3_replacement_policy,
         "--binary",
         str(binary),
     ]
