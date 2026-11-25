@@ -44,8 +44,10 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <iostream>
 #include <list>
 #include <queue>
+#include <set>
 #include <vector>
 
 #include "arch/generic/pcstate.hh"
@@ -59,8 +61,10 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fetch.hh"
 #include "cpu/o3/free_list.hh"
+#include "cpu/o3/freeflow.hh"
 #include "cpu/o3/ftq.hh"
 #include "cpu/o3/iew.hh"
+#include "cpu/o3/limits.hh"
 #include "cpu/o3/rename.hh"
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/scoreboard.hh"
@@ -108,7 +112,7 @@ class CPU : public BaseCPU
     };
 
     BaseMMU *mmu;
-    using LSQRequest = gem5::o3::LSQRequest;
+    using LSQRequest = LSQ::LSQRequest;
 
     using PerThreadUnifiedRenameMap =
         UnifiedRenameMap::PerThreadUnifiedRenameMap;
@@ -419,6 +423,12 @@ class CPU : public BaseCPU
 
     /** The decode stage. */
     Decode decode;
+
+  public:
+    /** [FREEFLOW] IST / FIST / RDT shared by decode, rename and IQ. */
+    FreeflowTables freeflow;
+
+  protected:
 
     /** The dispatch stage. */
     Rename rename;

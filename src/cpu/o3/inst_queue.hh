@@ -53,13 +53,12 @@
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dep_graph.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/freeflow.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/mem_dep_unit.hh"
 #include "cpu/o3/store_set.hh"
 #include "cpu/op_class.hh"
-#include "cpu/reg_class.hh"
 #include "cpu/timebuf.hh"
-#include "enums/IQInsertionPolicy.hh"
 #include "enums/SMTQueuePolicy.hh"
 #include "sim/eventq.hh"
 
@@ -133,8 +132,6 @@ class IQUnit : public SimObject
     {
         return _fuPool;
     }
-
-    bool isCapable(OpClass op_class) const;
 
   private:
     /** IQ sharing policy for SMT. */
@@ -256,6 +253,9 @@ class InstructionQueue
     /** Returns number of free entries for a thread. */
     unsigned numFreeEntries(const DynInstPtr &inst);
 
+    /** [FREEFLOW] Is the queue this inst is steered to (A/B/C) full? */
+    bool isQueueFull(const DynInstPtr &inst);
+
     /** Returns whether or not the IQ is full. */
     bool isFull();
 
@@ -335,9 +335,6 @@ class InstructionQueue
     /** Wakes all dependents of a completed instruction. */
     int wakeDependents(const DynInstPtr &completed_inst);
 
-    /** Wakes all dependents waiting on a destination register. */
-    int wakeDependents(PhysRegIdPtr dest_reg);
-
     /** Adds a ready memory instruction to the ready list. */
     void addReadyMemInst(const DynInstPtr &ready_inst);
 
@@ -400,9 +397,6 @@ class InstructionQueue
     /** List of Instruction Queues */
     std::vector<IQUnit *> iqs;
 
-    /** Insertion policy for routing instructions to IQs */
-    IQInsertionPolicy insertionPolicy;
-
     /** The memory dependence unit, which tracks/predicts memory dependences
      *  between instructions.
      */
@@ -442,25 +436,27 @@ class InstructionQueue
      */
     std::list<DynInstPtr> retryMemInsts;
 
-    /**
-     * Struct for comparing entries to be added to the priority queue.
-     * This gives reverse ordering to the instructions in terms of
-     * sequence numbers: the instructions with smaller sequence
-     * numbers (and hence are older) will be at the top of the
-     * priority queue.
-     */
-    struct PqCompare
-    {
-        bool operator()(const DynInstPtr &lhs, const DynInstPtr &rhs) const;
-    };
+    /** [FREEFLOW] The three strictly in-order queues (A, B, C).  Entries are
+     *  in program order per queue; only the head of each queue may issue.
+     *  Replaces the per-OpClass priority queues of the O3 IQ. */
+    std::list<DynInstPtr> ffQueues[FF_NumQueues];
 
-    typedef std::priority_queue<
-        DynInstPtr, std::vector<DynInstPtr>, PqCompare> ReadyInstQueue;
+    /** [FREEFLOW] Appends inst at the tail of its queue (insert path). */
+    void ffEnqueue(const DynInstPtr &inst);
 
-    /** List of ready instructions, per op class.  They are separated by op
-     *  class to allow for easy mapping to FUs.
-     */
-    ReadyInstQueue readyInsts[Num_OpClasses];
+    /** [FREEFLOW] (Re)inserts inst in program order (mem replay path),
+     *  no-op if it is already queued. */
+    void ffEnqueueSorted(const DynInstPtr &inst);
+
+    /** [FREEFLOW] Marks inst as operand-ready. */
+    void ffMarkReady(const DynInstPtr &inst);
+
+    /** [FREEFLOW] Tries to give inst a FU and send it to execute.
+     *  @return false if no FU is free (inst stays at head of its queue). */
+    bool ffTryIssue(const DynInstPtr &inst, IssueStruct *i2e_info);
+
+    /** [FREEFLOW] Updates the FIST set / reset counters once per cycle. */
+    void ffUpdateHeadCounters();
 
     /** List of non-speculative instructions that will be scheduled
      *  once the IQ gets a signal from commit.  While it's redundant to
@@ -472,41 +468,6 @@ class InstructionQueue
     std::map<InstSeqNum, DynInstPtr> nonSpecInsts;
 
     typedef std::map<InstSeqNum, DynInstPtr>::iterator NonSpecMapIt;
-
-    /** Entry for the list age ordering by op class. */
-    struct ListOrderEntry
-    {
-        OpClass queueType;
-        InstSeqNum oldestInst;
-    };
-
-    /** List that contains the age order of the oldest instruction of each
-     *  ready queue.  Used to select the oldest instruction available
-     *  among op classes.
-     *  @todo: Might be better to just move these entries around instead
-     *  of creating new ones every time the position changes due to an
-     *  instruction issuing.  Not sure std::list supports this.
-     */
-    std::list<ListOrderEntry> listOrder;
-
-    typedef typename std::list<ListOrderEntry>::iterator ListOrderIt;
-
-    /** Tracks if each ready queue is on the age order list. */
-    bool queueOnList[Num_OpClasses];
-
-    /** Iterators of each ready queue.  Points to their spot in the age order
-     *  list.
-     */
-    ListOrderIt readyIt[Num_OpClasses];
-
-    /** Add an op class to the age order list. */
-    void addToOrderList(OpClass op_class);
-
-    /**
-     * Called when the oldest instruction has been removed from a ready queue;
-     * this places that ready queue into the proper spot in the age order list.
-     */
-    void moveToYoungerInst(ListOrderIt age_order_it);
 
     DependencyGraph<DynInstPtr> dependGraph;
 
@@ -595,6 +556,14 @@ class InstructionQueue
          *  a squash.
          */
         statistics::Scalar squashedNonSpecRemoved;
+        /** [FREEFLOW] insts issued from each queue (A/B/C). */
+        statistics::Vector ffIssued;
+        /** [FREEFLOW] cycles a queue head was present but not ready. */
+        statistics::Vector ffHeadBlocked;
+        /** [FREEFLOW] FIST insertions (A-Q head blocked > threshold). */
+        statistics::Scalar ffFistInserts;
+        /** [FREEFLOW] FIST invalidations (C-Q head waited < threshold). */
+        statistics::Scalar ffFistInvalidates;
         // Also include number of instructions rescheduled and replayed.
 
         /** Distribution of number of instructions in the queue.

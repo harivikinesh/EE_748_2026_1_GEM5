@@ -320,6 +320,8 @@ class Decode
         statistics::Scalar decodedInsts;
         /** Stat for total number of squashed instructions. */
         statistics::Scalar squashedInsts;
+        /** [FREEFLOW] steering counts per queue */
+        statistics::Vector ffSteered;
     } stats;
 };
 

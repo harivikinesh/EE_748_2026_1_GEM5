@@ -172,9 +172,6 @@ class IEW
     /** Wakes all dependents of a completed instruction. */
     void wakeDependents(const DynInstPtr &inst);
 
-    /** Wakes misc register dependents after their producer commits. */
-    void wakeCommittedMiscRegDependents(const DynInstPtr &inst);
-
     /** Tells memory dependence unit that a memory instruction needs to be
      * rescheduled. It will re-execute once replayMemInst() is called.
      */
@@ -443,6 +440,8 @@ class IEW
         statistics::Scalar dispNonSpecInsts;
         /** Stat for number of times the IQ becomes full. */
         statistics::Scalar iqFullEvents;
+        /** [FREEFLOW] dispatch stalls because A-Q / B-Q / C-Q was full */
+        statistics::Vector ffQueueFullEvents;
         /** Stat for number of times the LSQ becomes full. */
         statistics::Scalar lsqFullEvents;
         /** Stat for total number of memory ordering violation events. */

@@ -287,6 +287,7 @@ Rename::resetStage()
     _status = Inactive;
 
     resumeSerialize = false;
+    resumeUnblocking = false;
 
     // Grab the number of free entries directly from the stages.
     for (ThreadID tid = 0; tid < numThreads; tid++) {
@@ -396,22 +397,7 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
 
             serializeInst[tid] = NULL;
         }
-    } else if (serializeInst[tid] &&
-               serializeInst[tid]->seqNum > squash_seq_num) {
-        // Handle the case where serializeInst points to an instruction
-        // that has been flushed but renameStatus is not SerializeStall.
-        // This can happen if the status changed after the serialize
-        // instruction was set but before squash occurred.
-        DPRINTF(Rename,
-                "[tid:%i] [squash sn:%llu] "
-                "Clearing flushed serializeInst with seqNum %llu\n",
-                tid, squash_seq_num, serializeInst[tid]->seqNum);
-        serializeInst[tid] = NULL;
     }
-
-    // Clear serializeOnNextInst to prevent marking flushed instructions
-    // as serializing after squash
-    serializeOnNextInst[tid] = false;
 
     // Set the status to Squashing.
     renameStatus[tid] = Squashing;
@@ -512,6 +498,12 @@ Rename::rename(bool &status_change, ThreadID tid)
         if (resumeSerialize) {
             resumeSerialize = false;
             block(tid);
+            toDecode->renameUnblock[tid] = false;
+        }
+    } else if (renameStatus[tid] == Unblocking) {
+        if (resumeUnblocking) {
+            block(tid);
+            resumeUnblocking = false;
             toDecode->renameUnblock[tid] = false;
         }
     }
@@ -753,6 +745,34 @@ Rename::renameInsts(ThreadID tid)
 
         renameDestRegs(inst, inst->threadNumber);
 
+        // [FREEFLOW] Iterative backward slice detection (Load Slice Core
+        // style).  If this instruction is a memory op, or already lives in
+        // the IST (i.e. is part of an address slice), the producers of its
+        // source registers are inserted in the IST.  Then this inst becomes
+        // the last writer of its destination physical registers in the RDT.
+        {
+            FreeflowTables &ff = cpu->freeflow;
+            if (ff.enable) {
+                const Addr pc = inst->pcState().instAddr();
+                if (inst->isMemRef() || ff.ist.contains(pc)) {
+                    for (int i = 0; i < inst->numSrcRegs(); ++i) {
+                        PhysRegIdPtr src = inst->renamedSrcIdx(i);
+                        Addr prod_pc;
+                        if (!src->isAlwaysReady() &&
+                            ff.rdt.getProducer(src->flatIndex(), prod_pc) &&
+                            prod_pc != pc) {
+                            ff.ist.insert(prod_pc);
+                        }
+                    }
+                }
+                for (int i = 0; i < inst->numDestRegs(); ++i) {
+                    PhysRegIdPtr dst = inst->renamedDestIdx(i);
+                    if (!dst->isAlwaysReady())
+                        ff.rdt.setProducer(dst->flatIndex(), pc);
+                }
+            }
+        }
+
         if (inst->isAtomic() || inst->isStore()) {
             storesInProgress[tid]++;
         } else if (inst->isLoad()) {
@@ -895,10 +915,12 @@ Rename::block(ThreadID tid)
     skidInsert(tid);
 
     // Only signal backwards to block if the previous stages do not think
-    // rename is already blocked. While Unblocking, decode already believes
-    // rename is stalled (skid drain); do not re-assert renameBlock.
+    // rename is already blocked.
     if (renameStatus[tid] != Blocked) {
-        if (renameStatus[tid] != Unblocking) {
+        // If resumeUnblocking is set, we unblocked during the squash,
+        // but now we're have unblocking status. We need to tell earlier
+        // stages to block.
+        if (resumeUnblocking || renameStatus[tid] != Unblocking) {
             toDecode->renameBlock[tid] = true;
             toDecode->renameUnblock[tid] = false;
             wroteToTimeBuffer = true;
@@ -1400,14 +1422,18 @@ Rename::checkSignalsAndUpdate(ThreadID tid)
 
     if (renameStatus[tid] == Squashing) {
         // Switch status to running if rename isn't being told to block or
-        // squash this cycle. Squash clears the skid buffer, so there is
-        // nothing to resume-unblock afterwards (unlike SerializeStall,
-        // which may still need resumeSerialize).
+        // squash this cycle.
         if (resumeSerialize) {
             DPRINTF(Rename,
                     "[tid:%i] Done squashing, switching to serialize.\n", tid);
 
             renameStatus[tid] = SerializeStall;
+            return true;
+        } else if (resumeUnblocking) {
+            DPRINTF(Rename,
+                    "[tid:%i] Done squashing, switching to unblocking.\n",
+                    tid);
+            renameStatus[tid] = Unblocking;
             return true;
         } else {
             DPRINTF(Rename, "[tid:%i] Done squashing, switching to running.\n",

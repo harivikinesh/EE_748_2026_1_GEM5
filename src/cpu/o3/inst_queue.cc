@@ -41,35 +41,19 @@
 
 #include "cpu/o3/inst_queue.hh"
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 
-#include "arch/generic/isa.hh"
-#include "base/cprintf.hh"
 #include "base/logging.hh"
-#include "base/stats/group.hh"
-#include "base/stats/info.hh"
-#include "base/stats/units.hh"
-#include "base/trace.hh"
-#include "base/types.hh"
-#include "cpu/inst_seq.hh"
-#include "cpu/o3/comm.hh"
-#include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
-#include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fu_pool.hh"
-#include "cpu/o3/iew.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/op_class.hh"
-#include "cpu/reg_class.hh"
-#include "cpu/timebuf.hh"
 #include "debug/IQ.hh"
 #include "enums/OpClass.hh"
-#include "enums/SMTQueuePolicy.hh"
 #include "params/BaseO3CPU.hh"
 #include "params/IQUnit.hh"
 #include "sim/core.hh"
-#include "sim/cur_tick.hh"
-#include "sim/eventq.hh"
 
 // clang complains about std::set being overloaded with Packet::set if
 // we open up the entire namespace std
@@ -207,12 +191,6 @@ IQUnit::numFreeEntries(const DynInstPtr &inst) const
     }
 }
 
-bool
-IQUnit::isCapable(OpClass op_class) const
-{
-    return _fuPool->isCapable(op_class);
-}
-
 InstructionQueue::FUCompletion::FUCompletion(const DynInstPtr &_inst,
                                              FUPool *fu_pool, int fu_idx,
                                              InstructionQueue *iq_ptr)
@@ -248,7 +226,6 @@ InstructionQueue::InstructionQueue(CPU *cpu_ptr, IEW *iew_ptr,
     : cpu(cpu_ptr),
       iewStage(iew_ptr),
       iqs(params.instQueues),
-      insertionPolicy(params.iqInsertionPolicy),
       numThreads(params.numThreads),
       totalWidth(params.issueWidth),
       commitToIEWDelay(params.commitToIEWDelay),
@@ -325,6 +302,14 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
                "removed from graph"),
       ADD_STAT(squashedNonSpecRemoved, statistics::units::Count::get(),
                "Number of squashed non-spec instructions that were removed"),
+      ADD_STAT(ffIssued, statistics::units::Count::get(),
+               "[FREEFLOW] Instructions issued from each queue (A/B/C)"),
+      ADD_STAT(ffHeadBlocked, statistics::units::Count::get(),
+               "[FREEFLOW] Cycles a queue head was present but not ready"),
+      ADD_STAT(ffFistInserts, statistics::units::Count::get(),
+               "[FREEFLOW] FIST insertions (A-Q head waited > threshold)"),
+      ADD_STAT(ffFistInvalidates, statistics::units::Count::get(),
+               "[FREEFLOW] FIST invalidations (C-Q head waited < threshold)"),
       ADD_STAT(numIssuedDist, statistics::units::Count::get(),
                "Number of insts issued each cycle"),
       ADD_STAT(statFuBusy, statistics::units::Count::get(),
@@ -388,6 +373,15 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
         queueResDist.subname(i, opClassStrings[i]);
     }
 */
+    ffIssued.init(FF_NumQueues).flags(statistics::total);
+    ffHeadBlocked.init(FF_NumQueues).flags(statistics::total);
+    ffIssued.subname(FF_AQ, "AQ"); ffIssued.subname(FF_BQ, "BQ");
+    ffIssued.subname(FF_CQ, "CQ");
+    ffHeadBlocked.subname(FF_AQ, "AQ"); ffHeadBlocked.subname(FF_BQ, "BQ");
+    ffHeadBlocked.subname(FF_CQ, "CQ");
+    ffFistInserts.prereq(ffFistInserts);
+    ffFistInvalidates.prereq(ffFistInvalidates);
+
     numIssuedDist
         .init(0,total_width,1)
         .flags(statistics::pdf)
@@ -537,14 +531,12 @@ InstructionQueue::resetState()
         squashedSeqNum[tid] = 0;
     }
 
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        while (!readyInsts[i].empty())
-            readyInsts[i].pop();
-        queueOnList[i] = false;
-        readyIt[i] = listOrder.end();
-    }
+    // [FREEFLOW] clear the three in-order queues
+    for (int q = 0; q < FF_NumQueues; ++q)
+        ffQueues[q].clear();
+    cpu->freeflow.setCounter = cpu->freeflow.resetCounter = 0;
+    cpu->freeflow.setCounterSeq = cpu->freeflow.resetCounterSeq = 0;
     nonSpecInsts.clear();
-    listOrder.clear();
     deferredMemInsts.clear();
     blockedMemInsts.clear();
     retryMemInsts.clear();
@@ -623,24 +615,16 @@ InstructionQueue::numFreeEntries(ThreadID tid)
 unsigned
 InstructionQueue::numFreeEntries(const DynInstPtr &inst)
 {
-    bool any_capable = false;
-    unsigned free_entries = 0;
-    for (auto iq : iqs) {
-        if (iq->isCapable(inst->opClass())) {
-            any_capable = true;
-            free_entries += iq->numFreeEntries(inst);
-        }
-    }
+    // [FREEFLOW] capacity is per queue: inst may only enter the IQUnit
+    // (A/B/C) it was steered to at decode.
+    auto iq = findIQ(inst);
+    return iq ? iq->numFreeEntries(inst) : 0;
+}
 
-    if (any_capable) {
-        return free_entries;
-    }
-
-    for (auto iq : iqs) {
-        free_entries += iq->numFreeEntries(inst->threadNumber);
-    }
-
-    return free_entries;
+bool
+InstructionQueue::isQueueFull(const DynInstPtr &inst)
+{
+    return numFreeEntries(inst) == 0;
 }
 
 // Might want to do something more complex if it knows how many instructions
@@ -676,73 +660,23 @@ InstructionQueue::allFUPools()
 bool
 InstructionQueue::hasReadyInsts()
 {
-    if (!listOrder.empty()) {
-        return true;
-    }
-
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        if (!readyInsts[i].empty()) {
+    // [FREEFLOW] only queue heads can issue
+    for (int q = 0; q < FF_NumQueues; ++q) {
+        if (!ffQueues[q].empty() && ffQueues[q].front()->ffReady)
             return true;
-        }
     }
-
     return false;
 }
 
 IQUnit *
 InstructionQueue::findIQ(const DynInstPtr &inst)
 {
-    bool any_capable = false;
-    if (insertionPolicy == IQInsertionPolicy::LeastLoaded) {
-        // LeastLoaded insertion policy
-        // Find the least loaded IQ to insert
-
-        IQUnit *best_iq = nullptr;
-        unsigned best_load = 0;
-
-        for (auto iq : iqs) {
-            if (iq->isCapable(inst->opClass())) {
-                any_capable = true;
-                if (iq->numFreeEntries(inst) > 0) {
-                    unsigned load = iq->numEntries() - iq->numFreeEntries();
-                    if (!best_iq || load < best_load) {
-                        best_iq = iq;
-                        best_load = load;
-                    }
-                }
-            }
-        }
-
-        if (best_iq) {
-            return best_iq;
-        }
-    } else if (insertionPolicy == IQInsertionPolicy::FirstMatch) {
-        // FirstMatch insertion policy (default)
-        // Find the first non-full IQ to insert
-
-        for (auto iq : iqs) {
-            if (iq->isCapable(inst->opClass())) {
-                any_capable = true;
-                if (iq->numFreeEntries(inst) > 0) {
-                    return iq;
-                }
-            }
-        }
-    } else {
-        fatal("Unknown IQ insertion policy %d\n", (int)insertionPolicy);
-    }
-
-    if (any_capable) {
-        return nullptr;
-    }
-
-    for (auto iq : iqs) {
-        if (iq->numFreeEntries(inst->threadNumber) > 0) {
-            return iq;
-        }
-    }
-
-    return nullptr;
+    // [FREEFLOW] steering decided in decode: iqs[0]=A-Q, iqs[1]=B-Q,
+    // iqs[2]=C-Q.  With fewer IQUnits configured the extra queues alias
+    // the last unit (functional, but capacity is then shared).
+    assert(!iqs.empty());
+    size_t idx = std::min<size_t>(inst->ffQueue, iqs.size() - 1);
+    return iqs[idx];
 }
 
 void
@@ -766,6 +700,9 @@ InstructionQueue::insert(const DynInstPtr &new_inst)
     auto iq = findIQ(new_inst);
     assert(iq);
     iq->insert(new_inst);
+
+    // [FREEFLOW] append at the tail of the steered in-order queue
+    ffEnqueue(new_inst);
 
     // Look through its source registers (physical regs), and mark any
     // dependencies.
@@ -811,6 +748,10 @@ InstructionQueue::insertNonSpec(const DynInstPtr &new_inst)
     assert(iq);
     iq->insert(new_inst);
 
+    // [FREEFLOW] non-spec insts also occupy a slot in their in-order queue
+    // and block it until commit schedules them.
+    ffEnqueue(new_inst);
+
     // Have this instruction set itself as the producer of its destination
     // register(s).
     addToProducers(new_inst);
@@ -849,57 +790,6 @@ InstructionQueue::getInstToExecute()
 }
 
 void
-InstructionQueue::addToOrderList(OpClass op_class)
-{
-    assert(!readyInsts[op_class].empty());
-
-    ListOrderEntry queue_entry;
-
-    queue_entry.queueType = op_class;
-
-    queue_entry.oldestInst = readyInsts[op_class].top()->seqNum;
-
-    ListOrderIt list_it = listOrder.begin();
-    ListOrderIt list_end_it = listOrder.end();
-
-    while (list_it != list_end_it) {
-        if ((*list_it).oldestInst > queue_entry.oldestInst) {
-            break;
-        }
-
-        list_it++;
-    }
-
-    readyIt[op_class] = listOrder.insert(list_it, queue_entry);
-    queueOnList[op_class] = true;
-}
-
-void
-InstructionQueue::moveToYoungerInst(ListOrderIt list_order_it)
-{
-    // Get iterator of next item on the list
-    // Delete the original iterator
-    // Determine if the next item is either the end of the list or younger
-    // than the new instruction.  If so, then add in a new iterator right here.
-    // If not, then move along.
-    ListOrderEntry queue_entry;
-    OpClass op_class = (*list_order_it).queueType;
-    ListOrderIt next_it = list_order_it;
-
-    ++next_it;
-
-    queue_entry.queueType = op_class;
-    queue_entry.oldestInst = readyInsts[op_class].top()->seqNum;
-
-    while (next_it != listOrder.end() &&
-           (*next_it).oldestInst < queue_entry.oldestInst) {
-        ++next_it;
-    }
-
-    readyIt[op_class] = listOrder.insert(next_it, queue_entry);
-}
-
-void
 InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
                                       int fu_idx)
 {
@@ -922,16 +812,172 @@ InstructionQueue::processFUCompletion(const DynInstPtr &inst, FUPool *fu_pool,
     instsToExecute.push_back(inst);
 }
 
-// @todo: Figure out a better way to remove the squashed items from the
-// lists.  Checking the top item of each list to see if it's squashed
-// wastes time and forces jumps.
+void
+InstructionQueue::ffEnqueue(const DynInstPtr &inst)
+{
+    ffQueues[inst->ffQueue].push_back(inst);
+    inst->ffReady = false;
+}
+
+void
+InstructionQueue::ffEnqueueSorted(const DynInstPtr &inst)
+{
+    auto &fq = ffQueues[inst->ffQueue];
+    for (auto it = fq.begin(); it != fq.end(); ++it) {
+        if (*it == inst)
+            return;                         // still queued
+        if ((*it)->seqNum > inst->seqNum) { // keep program order
+            fq.insert(it, inst);
+            return;
+        }
+    }
+    fq.push_back(inst);
+}
+
+void
+InstructionQueue::ffMarkReady(const DynInstPtr &inst)
+{
+    inst->ffReady = true;
+}
+
+bool
+InstructionQueue::ffTryIssue(const DynInstPtr &issuing_inst,
+                             IssueStruct *i2e_info)
+{
+    OpClass op_class = issuing_inst->opClass();
+    int idx = FUPool::NoNeedFU;
+    Cycles op_latency = Cycles(1);
+    ThreadID tid = issuing_inst->threadNumber;
+
+    IQUnit *iq = issuing_inst->iq;
+    assert(iq);
+    auto fu_pool = iq->fuPool();
+    if (op_class != No_OpClass) {
+        idx = fu_pool->getUnit(op_class);
+        if (issuing_inst->isFloating()) {
+            iqIOStats.fpAluAccesses++;
+        } else if (issuing_inst->isVector()) {
+            iqIOStats.vecAluAccesses++;
+        } else {
+            iqIOStats.intAluAccesses++;
+        }
+        if (idx > FUPool::NoFreeFU) {
+            op_latency = fu_pool->getOpLatency(op_class);
+        }
+    }
+
+    if (!(idx > FUPool::NoFreeFU || idx == FUPool::NoNeedFU ||
+          idx == FUPool::NoCapableFU)) {
+        assert(idx == FUPool::NoFreeFU);
+        iqStats.statFuBusy[op_class]++;
+        iqStats.fuBusy[tid]++;
+        return false;
+    }
+
+    if (op_latency == Cycles(1)) {
+        i2e_info->size++;
+        instsToExecute.push_back(issuing_inst);
+        if (idx >= 0)
+            fu_pool->freeUnitNextCycle(idx);
+        if (idx == FUPool::NoCapableFU)
+            issuing_inst->setNoCapableFU();
+    } else {
+        assert(idx != FUPool::NoCapableFU);
+        bool pipelined = fu_pool->isPipelined(op_class);
+        ++wbOutstanding;
+        auto execution = new FUCompletion(issuing_inst, fu_pool, idx, this);
+        cpu->schedule(execution, cpu->clockEdge(Cycles(op_latency - 1)));
+        if (!pipelined) {
+            execution->setFreeFU();
+        } else {
+            fu_pool->freeUnitNextCycle(idx);
+        }
+    }
+
+    DPRINTF(IQ, "Thread %i: Issuing instruction PC %s [sn:%llu] from "
+            "queue %i\n", tid, issuing_inst->pcState(),
+            issuing_inst->seqNum, issuing_inst->ffQueue);
+
+    issuing_inst->ffReady = false;
+    issuing_inst->setIssued();
+
+#if TRACING_ON
+    issuing_inst->issueTick = curTick() - issuing_inst->fetchTick;
+#endif
+    if (issuing_inst->firstIssue == -1)
+        issuing_inst->firstIssue = curTick();
+
+    if (!issuing_inst->isMemRef()) {
+        // Memory instructions can not be freed from the IQ until they
+        // complete.
+        issuing_inst->clearInIQ();
+    } else {
+        memDepUnit[tid].issue(issuing_inst);
+    }
+
+    iqStats.issuedInstType[tid][op_class]++;
+    iqStats.ffIssued[issuing_inst->ffQueue]++;
+    return true;
+}
+
+void
+InstructionQueue::ffUpdateHeadCounters()
+{
+    FreeflowTables &ff = cpu->freeflow;
+
+    for (int q = 0; q < FF_NumQueues; ++q) {
+        if (!ffQueues[q].empty() && !ffQueues[q].front()->ffReady)
+            ++iqStats.ffHeadBlocked[q];
+    }
+
+    // Set counter: cycles the A-Q head has been waiting (not ready).
+    auto &aq = ffQueues[FF_AQ];
+    if (aq.empty()) {
+        ff.setCounter = 0;
+        ff.setCounterSeq = 0;
+    } else {
+        const DynInstPtr &h = aq.front();
+        if (h->seqNum != ff.setCounterSeq) {
+            ff.setCounter = 0;
+            ff.setCounterSeq = h->seqNum;
+        }
+        if (!h->ffReady && !h->isNonSpeculative()) {
+            if (ff.setCounter < ff.counterMax)
+                ++ff.setCounter;
+            if (ff.setCounter > ff.latencyThreshold) {
+                if (ff.enable) {
+                    ff.fist.insert(h->pcState().instAddr());
+                    ++iqStats.ffFistInserts;
+                }
+                ff.setCounter = 0;
+            }
+        }
+    }
+
+    // Reset counter: cycles the C-Q head has been waiting (not ready).
+    auto &cq = ffQueues[FF_CQ];
+    if (cq.empty()) {
+        ff.resetCounter = 0;
+        ff.resetCounterSeq = 0;
+    } else {
+        const DynInstPtr &h = cq.front();
+        if (h->seqNum != ff.resetCounterSeq) {
+            ff.resetCounter = 0;
+            ff.resetCounterSeq = h->seqNum;
+        }
+        if (!h->ffReady && ff.resetCounter < ff.counterMax)
+            ++ff.resetCounter;
+    }
+}
+
 void
 InstructionQueue::scheduleReadyInsts()
 {
     DPRINTF(IQ, "Attempting to schedule ready instructions from "
-            "the IQ.\n");
+            "the A/B/C queues.\n");
 
     IssueStruct *i2e_info = issueToExecuteQueue->access(0);
+    FreeflowTables &ff = cpu->freeflow;
 
     DynInstPtr mem_inst;
     while ((mem_inst = getDeferredMemInstToExecute())) {
@@ -943,164 +989,61 @@ InstructionQueue::scheduleReadyInsts()
         addReadyMemInst(mem_inst);
     }
 
-    // Have iterator to head of the list
-    // While I haven't exceeded bandwidth or reached the end of the list,
-    // Try to get a FU that can do what this op needs.
-    // If successful, change the oldestInst to the new top of the list, put
-    // the queue in the proper place in the list.
-    // Increment the iterator.
-    // This will avoid trying to schedule a certain op class if there are no
-    // FUs that handle it.
-    int total_issued = 0;
-    ListOrderIt order_it = listOrder.begin();
-    ListOrderIt order_end_it = listOrder.end();
+    ffUpdateHeadCounters();
 
-    while (total_issued < totalWidth && order_it != order_end_it) {
-        OpClass op_class = (*order_it).queueType;
+    // [FREEFLOW] Only the head of each in-order queue is a candidate.
+    // Free FUs are handed out in priority order B-Q > C-Q > A-Q (paper
+    // III-B3); up to issueWidth in total.  A queue whose head is not ready
+    // (or finds no free FU) simply stops; the others still get their turn.
+    static const uint8_t prio[FF_NumQueues] = {FF_BQ, FF_CQ, FF_AQ};
+    unsigned total_issued = 0;
 
-        assert(!readyInsts[op_class].empty());
+    for (uint8_t q : prio) {
+        auto &fq = ffQueues[q];
+        while (total_issued < totalWidth && !fq.empty()) {
+            DynInstPtr head = fq.front();
 
-        DynInstPtr issuing_inst = readyInsts[op_class].top();
+            if (head->isSquashed()) {
+                fq.pop_front();
+                ++iqStats.squashedInstsIssued;
+                continue;
+            }
+            if (!head->ffReady)
+                break;                      // in-order: head blocks queue
 
-        if (issuing_inst->isFloating()) {
-            iqIOStats.fpInstQueueReads++;
-        } else if (issuing_inst->isVector()) {
-            iqIOStats.vecInstQueueReads++;
-        } else {
-            iqIOStats.intInstQueueReads++;
-        }
-
-        assert(issuing_inst->seqNum == (*order_it).oldestInst);
-
-        if (issuing_inst->isSquashed()) {
-            readyInsts[op_class].pop();
-
-            if (!readyInsts[op_class].empty()) {
-                moveToYoungerInst(order_it);
+            if (head->isFloating()) {
+                iqIOStats.fpInstQueueReads++;
+            } else if (head->isVector()) {
+                iqIOStats.vecInstQueueReads++;
             } else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
+                iqIOStats.intInstQueueReads++;
             }
 
-            listOrder.erase(order_it++);
+            if (!ffTryIssue(head, i2e_info))
+                break;                      // no FU for this head
 
-            ++iqStats.squashedInstsIssued;
-
-            continue;
-        }
-
-        int idx = FUPool::NoNeedFU;
-        Cycles op_latency = Cycles(1);
-        ThreadID tid = issuing_inst->threadNumber;
-
-        IQUnit *iq = issuing_inst->iq;
-        assert(iq);
-        auto fu_pool = iq->fuPool();
-        if (op_class != No_OpClass) {
-            idx = fu_pool->getUnit(op_class);
-            if (issuing_inst->isFloating()) {
-                iqIOStats.fpAluAccesses++;
-            } else if (issuing_inst->isVector()) {
-                iqIOStats.vecAluAccesses++;
-            } else {
-                iqIOStats.intAluAccesses++;
-            }
-            if (idx > FUPool::NoFreeFU) {
-                op_latency = fu_pool->getOpLatency(op_class);
-            }
-        }
-
-        // If we have an instruction that doesn't require a FU, or a
-        // valid FU, then schedule for execution.
-        if (idx > FUPool::NoFreeFU || idx == FUPool::NoNeedFU ||
-            idx == FUPool::NoCapableFU) {
-            if (op_latency == Cycles(1)) {
-                i2e_info->size++;
-                instsToExecute.push_back(issuing_inst);
-
-                // Add the FU onto the list of FU's to be freed next
-                // cycle if we used one.
-                if (idx >= 0)
-                    fu_pool->freeUnitNextCycle(idx);
-
-                // CPU has no capable FU for the instruction
-                // but this may be OK if the instruction gets
-                // squashed. Remember this and give IEW
-                // the opportunity to trigger a fault
-                // if the instruction is unsupported.
-                // Otherwise, commit will panic.
-                if (idx == FUPool::NoCapableFU)
-                  issuing_inst->setNoCapableFU();
-            } else {
-                assert(idx != FUPool::NoCapableFU);
-                bool pipelined = fu_pool->isPipelined(op_class);
-                // Generate completion event for the FU
-                ++wbOutstanding;
-                auto execution =
-                    new FUCompletion(issuing_inst, fu_pool, idx, this);
-
-                cpu->schedule(execution,
-                              cpu->clockEdge(Cycles(op_latency - 1)));
-
-                if (!pipelined) {
-                    // If FU isn't pipelined, then it must be freed
-                    // upon the execution completing.
-                    execution->setFreeFU();
-                } else {
-                    // Add the FU onto the list of FU's to be freed next cycle.
-                    fu_pool->freeUnitNextCycle(idx);
-                }
-            }
-
-            DPRINTF(IQ, "Thread %i: Issuing instruction PC %s "
-                    "[sn:%llu]\n",
-                    tid, issuing_inst->pcState(),
-                    issuing_inst->seqNum);
-
-            readyInsts[op_class].pop();
-
-            if (!readyInsts[op_class].empty()) {
-                moveToYoungerInst(order_it);
-            } else {
-                readyIt[op_class] = listOrder.end();
-                queueOnList[op_class] = false;
-            }
-
-            issuing_inst->setIssued();
+            fq.pop_front();
             ++total_issued;
 
-#if TRACING_ON
-            issuing_inst->issueTick = curTick() - issuing_inst->fetchTick;
-#endif
-
-            if (issuing_inst->firstIssue == -1)
-                issuing_inst->firstIssue = curTick();
-
-            if (!issuing_inst->isMemRef()) {
-                // Memory instructions can not be freed from the IQ until they
-                // complete.
-                issuing_inst->clearInIQ();
-            } else {
-                memDepUnit[tid].issue(issuing_inst);
+            // C-Q head that issued after waiting fewer than 'threshold'
+            // cycles is no longer a high latency inst: drop it from FIST.
+            if (q == FF_CQ) {
+                if (ff.enable && ff.resetCounter < ff.latencyThreshold) {
+                    ff.fist.invalidate(head->pcState().instAddr());
+                    ++iqStats.ffFistInvalidates;
+                }
+                ff.resetCounter = 0;
+                ff.resetCounterSeq = 0;
+            } else if (q == FF_AQ) {
+                ff.setCounter = 0;
+                ff.setCounterSeq = 0;
             }
-
-            listOrder.erase(order_it++);
-            iqStats.issuedInstType[tid][op_class]++;
-        } else {
-            assert(idx == FUPool::NoFreeFU);
-            iqStats.statFuBusy[op_class]++;
-            iqStats.fuBusy[tid]++;
-            ++order_it;
         }
     }
 
     iqStats.numIssuedDist.sample(total_issued);
-    iqStats.instsIssued+= total_issued;
+    iqStats.instsIssued += total_issued;
 
-    // If we issued any instructions, tell the CPU we had activity.
-    // @todo If the way deferred memory instructions are handeled due to
-    // translation changes then the deferredMemInsts condition should be
-    // removed from the code below.
     if (total_issued || !retryMemInsts.empty() || !deferredMemInsts.empty()) {
         cpu->activityThisCycle();
     } else {
@@ -1151,55 +1094,10 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
 }
 
 int
-InstructionQueue::wakeDependents(PhysRegIdPtr dest_reg)
+InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
 {
     int dependents = 0;
 
-    // Serializing fixed-mapping registers do not use the IQ dependency
-    // graph.
-    if (dest_reg->isAlwaysReady()) {
-        DPRINTF(IQ, "Reg %d [%s] is part of a fix mapping, skipping\n",
-                dest_reg->index(), dest_reg->className());
-        return dependents;
-    }
-
-    DPRINTF(IQ, "Waking any dependents on register %i (%s).\n",
-            dest_reg->index(), dest_reg->className());
-
-    // Go through the dependency chain, marking the registers as ready within
-    // the waiting instructions.
-    DynInstPtr dep_inst = dependGraph.pop(dest_reg->flatIndex());
-
-    while (dep_inst) {
-        DPRINTF(IQ, "Waking up a dependent instruction, [sn:%llu] PC %s.\n",
-                dep_inst->seqNum, dep_inst->pcState());
-
-        // Might want to give more information to the instruction so that it
-        // knows which of its source registers is ready. However that would
-        // mean that the dependency graph entries would need to hold the
-        // src_reg_idx.
-        dep_inst->markSrcRegReady();
-
-        addIfReady(dep_inst);
-
-        dep_inst = dependGraph.pop(dest_reg->flatIndex());
-
-        ++dependents;
-    }
-
-    // Reset the head node now that all of its dependents have been woken up.
-    assert(dependGraph.empty(dest_reg->flatIndex()));
-    dependGraph.clearInst(dest_reg->flatIndex());
-
-    // Mark the scoreboard as having that register ready.
-    regScoreboard[dest_reg->flatIndex()] = true;
-
-    return dependents;
-}
-
-int
-InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
-{
     // The instruction queue here takes care of both floating and int ops
     if (completed_inst->isFloating()) {
         iqIOStats.fpInstQueueWakeupAccesses++;
@@ -1208,6 +1106,8 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
     } else {
         iqIOStats.intInstQueueWakeupAccesses++;
     }
+
+    completed_inst->lastWakeDependents = curTick();
 
     DPRINTF(IQ, "Waking dependents of completed instruction.\n");
 
@@ -1221,7 +1121,7 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
         memDepUnit[tid].completeInst(completed_inst);
 
         DPRINTF(IQ, "Completing mem instruction PC: %s [sn:%llu]\n",
-                completed_inst->pcState(), completed_inst->seqNum);
+            completed_inst->pcState(), completed_inst->seqNum);
 
         completed_inst->clearInIQ();
         completed_inst->memOpDone(true);
@@ -1231,31 +1131,25 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
         memDepUnit[tid].completeInst(completed_inst);
     }
 
-    int dependents = 0;
-    for (int dest_reg_idx = 0; dest_reg_idx < completed_inst->numDestRegs();
-         ++dest_reg_idx) {
+    for (int dest_reg_idx = 0;
+         dest_reg_idx < completed_inst->numDestRegs();
+         dest_reg_idx++)
+    {
         PhysRegIdPtr dest_reg =
             completed_inst->renamedDestIdx(dest_reg_idx);
 
-        // Misc register writes become visible at commit, so their dependents
-        // are woken by the commit-time path.
-        if (dest_reg->is(MiscRegClass)) {
-            continue;
-        }
-
-        // Serializing fixed-mapping registers do not use the IQ dependency
-        // graph or pinned-write accounting.
+        // Special case of uniq or control registers.  They are not
+        // handled by the IQ and thus have no dependency graph entry.
         if (dest_reg->isAlwaysReady()) {
             DPRINTF(IQ, "Reg %d [%s] is part of a fix mapping, skipping\n",
                     dest_reg->index(), dest_reg->className());
             continue;
         }
 
-        // Avoid waking up dependents if the register is pinned.
+        // Avoid waking up dependents if the register is pinned
         dest_reg->decrNumPinnedWritesToComplete();
-        if (dest_reg->isPinned()) {
+        if (dest_reg->isPinned())
             completed_inst->setPinnedRegsWritten();
-        }
 
         if (dest_reg->getNumPinnedWritesToComplete() != 0) {
             DPRINTF(IQ, "Reg %d [%s] is pinned, skipping\n",
@@ -1263,38 +1157,55 @@ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
             continue;
         }
 
-        dependents += wakeDependents(dest_reg);
-    }
+        DPRINTF(IQ, "Waking any dependents on register %i (%s).\n",
+                dest_reg->index(),
+                dest_reg->className());
 
-    if (dependents) {
-        completed_inst->lastWakeDependents = curTick();
-    }
+        //Go through the dependency chain, marking the registers as
+        //ready within the waiting instructions.
+        DynInstPtr dep_inst = dependGraph.pop(dest_reg->flatIndex());
 
+        while (dep_inst) {
+            DPRINTF(IQ, "Waking up a dependent instruction, [sn:%llu] "
+                    "PC %s.\n", dep_inst->seqNum, dep_inst->pcState());
+
+            // Might want to give more information to the instruction
+            // so that it knows which of its source registers is
+            // ready.  However that would mean that the dependency
+            // graph entries would need to hold the src_reg_idx.
+            dep_inst->markSrcRegReady();
+
+            addIfReady(dep_inst);
+
+            dep_inst = dependGraph.pop(dest_reg->flatIndex());
+
+            ++dependents;
+        }
+
+        // Reset the head node now that all of its dependents have
+        // been woken up.
+        assert(dependGraph.empty(dest_reg->flatIndex()));
+        dependGraph.clearInst(dest_reg->flatIndex());
+
+        // Mark the scoreboard as having that register ready.
+        regScoreboard[dest_reg->flatIndex()] = true;
+    }
     return dependents;
 }
 
 void
 InstructionQueue::addReadyMemInst(const DynInstPtr &ready_inst)
 {
-    OpClass op_class = ready_inst->opClass();
+    // [FREEFLOW] A mem inst that was already issued and is being replayed
+    // (cache blocked / translation deferred / rescheduled) is older than
+    // everything left in B-Q, so it re-enters at its program-order slot.
+    if (ready_inst->isSquashed())
+        return;
+    ffEnqueueSorted(ready_inst);
+    ffMarkReady(ready_inst);
 
-    assert(op_class < Num_OpClasses);
-
-    readyInsts[op_class].push(ready_inst);
-
-    // Will need to reorder the list if either a queue is not on the list,
-    // or it has an older instruction than last time.
-    if (!queueOnList[op_class]) {
-        addToOrderList(op_class);
-    } else if (readyInsts[op_class].top()->seqNum  <
-               (*readyIt[op_class]).oldestInst) {
-        listOrder.erase(readyIt[op_class]);
-        addToOrderList(op_class);
-    }
-
-    DPRINTF(IQ, "Instruction is ready to issue, putting it onto "
-            "the ready list, PC %s opclass:%i [sn:%llu].\n",
-            ready_inst->pcState(), op_class, ready_inst->seqNum);
+    DPRINTF(IQ, "Memory instruction is ready to issue, PC %s [sn:%llu].\n",
+            ready_inst->pcState(), ready_inst->seqNum);
 }
 
 void
@@ -1405,6 +1316,17 @@ InstructionQueue::squash(ThreadID tid)
 
     doSquash(tid);
 
+    // [FREEFLOW] drop squashed instructions from the three queues (they are
+    // in program order, but threads are interleaved, so filter by tid/seq).
+    for (int q = 0; q < FF_NumQueues; ++q) {
+        ffQueues[q].remove_if([&](const DynInstPtr &i) {
+            return i->threadNumber == tid &&
+                   i->seqNum > squashedSeqNum[tid];
+        });
+    }
+    cpu->freeflow.setCounter = cpu->freeflow.resetCounter = 0;
+    cpu->freeflow.setCounterSeq = cpu->freeflow.resetCounterSeq = 0;
+
     // Also tell the memory dependence unit to squash.
     memDepUnit[tid].squash(squashedSeqNum[tid], tid);
 }
@@ -1495,14 +1417,11 @@ InstructionQueue::doSquash(ThreadID tid)
                 // nonSpecInsts already when they are ready, and so we
                 // cannot always expect to find them
                 if (ns_inst_it == nonSpecInsts.end()) {
-                    // Non-speculative instructions may already have been
-                    // removed from nonSpecInsts after commit releases
-                    // them for execution -- a barrier still at the ROB
-                    // head is the common case. Memory references may
-                    // also have been removed after becoming ready.
+                    // loads that became ready but stalled on a
+                    // blocked cache are alreayd removed from
+                    // nonSpecInsts, and have not faulted
                     assert(squashed_inst->getFault() != NoFault ||
-                           squashed_inst->isMemRef() ||
-                           squashed_inst->isAtCommit());
+                           squashed_inst->isMemRef());
                 } else {
 
                     (*ns_inst_it).second = NULL;
@@ -1547,13 +1466,6 @@ InstructionQueue::doSquash(ThreadID tid)
         instList[tid].erase(squash_it--);
         ++iqStats.squashedInstsExamined;
     }
-}
-
-bool
-InstructionQueue::PqCompare::operator()(
-        const DynInstPtr &lhs, const DynInstPtr &rhs) const
-{
-    return lhs->seqNum > rhs->seqNum;
 }
 
 bool
@@ -1657,36 +1569,19 @@ InstructionQueue::addIfReady(const DynInstPtr &inst)
             return;
         }
 
-        OpClass op_class = inst->opClass();
-
-        assert(op_class < Num_OpClasses);
-
-        DPRINTF(IQ, "Instruction is ready to issue, putting it onto "
-                "the ready list, PC %s opclass:%i [sn:%llu].\n",
-                inst->pcState(), op_class, inst->seqNum);
-
-        readyInsts[op_class].push(inst);
-
-        // Will need to reorder the list if either a queue is not on the list,
-        // or it has an older instruction than last time.
-        if (!queueOnList[op_class]) {
-            addToOrderList(op_class);
-        } else if (readyInsts[op_class].top()->seqNum  <
-                   (*readyIt[op_class]).oldestInst) {
-            listOrder.erase(readyIt[op_class]);
-            addToOrderList(op_class);
-        }
+        // [FREEFLOW] wakeup only flags the inst; selection is done from the
+        // heads of the in-order queues in scheduleReadyInsts().
+        ffMarkReady(inst);
     }
 }
 
 void
 InstructionQueue::dumpLists()
 {
-    for (int i = 0; i < Num_OpClasses; ++i) {
-        cprintf("Ready list %i size: %i\n", i, readyInsts[i].size());
-
-        cprintf("\n");
+    for (int q = 0; q < FF_NumQueues; ++q) {
+        cprintf("FF queue %i size: %i\n", q, ffQueues[q].size());
     }
+    cprintf("\n");
 
     cprintf("Non speculative list size: %i\n", nonSpecInsts.size());
 
@@ -1699,22 +1594,6 @@ InstructionQueue::dumpLists()
         cprintf("%s [sn:%llu]", (*non_spec_it).second->pcState(),
                 (*non_spec_it).second->seqNum);
         ++non_spec_it;
-    }
-
-    cprintf("\n");
-
-    ListOrderIt list_order_it = listOrder.begin();
-    ListOrderIt list_order_end_it = listOrder.end();
-    int i = 1;
-
-    cprintf("List order: ");
-
-    while (list_order_it != list_order_end_it) {
-        cprintf("%i OpClass:%i [sn:%llu] ", i, (*list_order_it).queueType,
-                (*list_order_it).oldestInst);
-
-        ++list_order_it;
-        ++i;
     }
 
     cprintf("\n");

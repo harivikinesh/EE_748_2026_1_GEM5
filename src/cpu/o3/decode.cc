@@ -42,23 +42,15 @@
 #include "cpu/o3/decode.hh"
 
 #include "arch/generic/pcstate.hh"
-#include "base/logging.hh"
-#include "base/stats/group.hh"
-#include "base/stats/info.hh"
-#include "base/stats/units.hh"
 #include "base/trace.hh"
-#include "base/types.hh"
 #include "cpu/inst_seq.hh"
-#include "cpu/o3/comm.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
-#include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/freeflow.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/timebuf.hh"
 #include "debug/Activity.hh"
 #include "debug/Decode.hh"
 #include "params/BaseO3CPU.hh"
-#include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
 
 // clang complains about std::set being overloaded with Packet::set if
@@ -179,8 +171,14 @@ Decode::DecodeStats::DecodeStats(CPU *cpu)
       ADD_STAT(decodedInsts, statistics::units::Count::get(),
                "Number of instructions handled by decode"),
       ADD_STAT(squashedInsts, statistics::units::Count::get(),
-               "Number of squashed instructions handled by decode")
+               "Number of squashed instructions handled by decode"),
+      ADD_STAT(ffSteered, statistics::units::Count::get(),
+               "[FREEFLOW] Instructions steered to A-Q/B-Q/C-Q")
 {
+    ffSteered.init(3).flags(statistics::total);
+    ffSteered.subname(0, "AQ");
+    ffSteered.subname(1, "BQ");
+    ffSteered.subname(2, "CQ");
     status.init(ThreadStatusMax).flags(statistics::pdf | statistics::nozero);
     for (int i = 0; i < ThreadStatusMax; ++i) {
         status.subname(i, statusStrings[i]);
@@ -698,6 +696,30 @@ Decode::decodeInsts(ThreadID tid)
         // too much for function correctness.
         if (inst->numSrcRegs() == 0) {
             inst->setCanIssue();
+        }
+
+        // [FREEFLOW] Steer the instruction to one of the three in-order
+        // queues.  Memory ops / barriers always go to B-Q; any other
+        // instruction whose PC is in the IST (address generating slice) goes
+        // to B-Q; PCs in FIST (blocked A-Q head before) go to C-Q; the rest
+        // to A-Q.  IST is trained in rename (needs RDT / physical regs),
+        // FIST is trained at the A-Q / C-Q heads inside the IQ.
+        {
+            FreeflowTables &ff = cpu->freeflow;
+            uint8_t q = FF_AQ;
+            if (ff.enable) {
+                const Addr pc = inst->pcState().instAddr();
+                if (inst->isMemRef() || inst->isMemBarrier() ||
+                    inst->isReadBarrier() || inst->isWriteBarrier() ||
+                    ff.ist.lookup(pc)) {
+                    q = FF_BQ;
+                } else if (ff.fist.lookup(pc)) {
+                    q = FF_CQ;
+                }
+            }
+            inst->ffQueue = q;
+            inst->ffReady = false;
+            ++stats.ffSteered[q];
         }
 
         // This current instruction is valid, so add it into the decode

@@ -46,31 +46,16 @@
 #include "cpu/o3/iew.hh"
 
 #include <queue>
-#include <string>
 
-#include "arch/generic/pcstate.hh"
-#include "base/logging.hh"
-#include "base/stats/group.hh"
-#include "base/stats/info.hh"
-#include "base/stats/units.hh"
-#include "base/trace.hh"
-#include "base/types.hh"
 #include "cpu/checker/cpu.hh"
-#include "cpu/o3/comm.hh"
-#include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
-#include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fu_pool.hh"
 #include "cpu/o3/limits.hh"
-#include "cpu/o3/lsq_unit.hh"
-#include "cpu/o3/scoreboard.hh"
 #include "cpu/timebuf.hh"
 #include "debug/Activity.hh"
 #include "debug/Drain.hh"
 #include "debug/IEW.hh"
 #include "params/BaseO3CPU.hh"
-#include "sim/cur_tick.hh"
-#include "sim/probe/probe.hh"
 
 namespace gem5
 {
@@ -186,6 +171,8 @@ IEW::IEWStats::IEWStats(CPU *cpu)
                "Number of dispatched non-speculative instructions"),
       ADD_STAT(iqFullEvents, statistics::units::Count::get(),
                "Number of times the IQ has become full, causing a stall"),
+      ADD_STAT(ffQueueFullEvents, statistics::units::Count::get(),
+               "[FREEFLOW] Dispatch stalls caused by A-Q/B-Q/C-Q being full"),
       ADD_STAT(lsqFullEvents, statistics::units::Count::get(),
                "Number of times the LSQ has become full, causing a stall"),
       ADD_STAT(memOrderViolationEvents, statistics::units::Count::get(),
@@ -215,6 +202,10 @@ IEW::IEWStats::IEWStats(CPU *cpu)
                                        statistics::units::Count>::get(),
                "Average fanout of values written-back")
 {
+    ffQueueFullEvents.init(3).flags(statistics::total);
+    ffQueueFullEvents.subname(0, "AQ");
+    ffQueueFullEvents.subname(1, "BQ");
+    ffQueueFullEvents.subname(2, "CQ");
     dispatchStatus.init(ThreadStatusMax)
         .flags(statistics::pdf | statistics::nozero);
     execStatus.init(ThreadStatusMax)
@@ -575,39 +566,6 @@ IEW::wakeDependents(const DynInstPtr& inst)
 }
 
 void
-IEW::wakeCommittedMiscRegDependents(const DynInstPtr &inst)
-{
-    int dependents = 0;
-    const bool update_producer = inst->lastWakeDependents == -1;
-
-    DPRINTF(IEW,
-            "Waking misc register dependents of committed instruction.\n");
-
-    assert(!inst->isSquashed());
-
-    for (int i = 0; i < inst->numDestRegs(); i++) {
-        PhysRegIdPtr dest_reg = inst->renamedDestIdx(i);
-        if (!dest_reg->is(MiscRegClass)) {
-            continue;
-        }
-
-        dependents += instQueue.wakeDependents(dest_reg);
-
-        DPRINTF(IEW, "Setting committed misc register %i (%s)\n",
-                dest_reg->index(), dest_reg->className());
-        scoreboard->setReg(dest_reg);
-    }
-
-    if (dependents) {
-        ThreadID tid = inst->threadNumber;
-        if (update_producer) {
-            iewStats.producerInst[tid]++;
-        }
-        iewStats.consumerInst[tid] += dependents;
-    }
-}
-
-void
 IEW::rescheduleMemInst(const DynInstPtr& inst)
 {
     instQueue.rescheduleMemInst(inst);
@@ -754,8 +712,12 @@ IEW::checkStall(ThreadID tid)
     if (fromCommit->commitInfo[tid].robSquashing) {
         DPRINTF(IEW,"[tid:%i] Stall from Commit stage detected.\n",tid);
         ret_val = true;
-    } else if (instQueue.isFull(tid)) {
-        DPRINTF(IEW,"[tid:%i] Stall: IQ  is full.\n",tid);
+    } else if (!skidBuffer[tid].empty() ?
+               instQueue.isQueueFull(skidBuffer[tid].front()) :
+               instQueue.isFull(tid)) {
+        // [FREEFLOW] the oldest waiting instruction needs a slot in its own
+        // queue (A/B/C); stay blocked only while *that* queue is full.
+        DPRINTF(IEW,"[tid:%i] Stall: target in-order queue is full.\n",tid);
         ret_val = true;
     }
 
@@ -988,7 +950,9 @@ IEW::dispatchInsts(ThreadID tid)
 
         // Check for full conditions.
         if (instQueue.isFull(inst)) {
-            DPRINTF(IEW, "[tid:%i] Issue: IQ has become full.\n", tid);
+            DPRINTF(IEW, "[tid:%i] Issue: IQ (queue %i) has become full.\n",
+                    tid, inst->ffQueue);
+            ++iewStats.ffQueueFullEvents[inst->ffQueue];
 
             // Call function to start blocking.
             block(tid);
@@ -1455,27 +1419,20 @@ IEW::writebackInsts()
             int dependents = instQueue.wakeDependents(inst);
 
             for (int i = 0; i < inst->numDestRegs(); i++) {
-                PhysRegIdPtr dest_reg = inst->renamedDestIdx(i);
-                if (dest_reg->is(MiscRegClass)) {
-                    continue;
-                }
-
                 // Mark register as ready if not pinned
-                if (dest_reg->getNumPinnedWritesToComplete() == 0) {
-                    DPRINTF(IEW, "Setting Destination Register %i (%s)\n",
-                            dest_reg->index(), dest_reg->className());
-                    scoreboard->setReg(dest_reg);
+                if (inst->renamedDestIdx(i)->
+                        getNumPinnedWritesToComplete() == 0) {
+                    DPRINTF(IEW,"Setting Destination Register %i (%s)\n",
+                            inst->renamedDestIdx(i)->index(),
+                            inst->renamedDestIdx(i)->className());
+                    scoreboard->setReg(inst->renamedDestIdx(i));
                 }
             }
 
-            // Misc-register dependents are excluded here. They are woken and
-            // accounted for after the producer commits its misc-register
-            // updates.
             if (dependents) {
                 iewStats.producerInst[tid]++;
-                iewStats.consumerInst[tid] += dependents;
+                iewStats.consumerInst[tid]+= dependents;
             }
-
             iewStats.writebackCount[tid]++;
         }
     }
@@ -1504,6 +1461,7 @@ IEW::tick()
         DPRINTF(IEW,"Issue: Processing [tid:%i]\n", tid);
 
         checkSignalsAndUpdate(tid);
+        
         dispatch(tid);
     }
 

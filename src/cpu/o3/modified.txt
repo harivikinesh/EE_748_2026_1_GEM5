@@ -1,0 +1,150 @@
+=====================================================================
+ FREEFLOW CORE (ICCD'19) ON GEM5 O3  --  CHANGE LOG / DEBUG GUIDE
+ Every edit is tagged  [FREEFLOW]  in the source (grep -rn FREEFLOW).
+ freeflow.patch = full diff vs the original zip (use `patch -p0`). (old note: ../o3_orig_backup was taken after the first 3
+ small edits; the zip is the true original) -> `diff -u` for each file.
+ STATUS: written but NOT compiled or run (no gem5 tree in this sandbox).
+         Expect a few compile fixes on the first build.
+=====================================================================
+
+DESIGN (what "Freeflow" means here)
+  * Rename + ROB are KEPT.  ROB == the paper's scoreboard: execution is
+    out of queue order across A/B/C, commit stays in program order.
+    Squash / fault / replay machinery is therefore untouched.
+  * IQ is now three strictly in-order FIFOs:
+        A-Q  compute               (default)
+        B-Q  loads/stores/atomics/mem barriers + AGI slice (IST hit)
+        C-Q  PCs found in FIST (instrs that blocked A-Q head > 6 cycles)
+  * Steering happens in DECODE (IST lookup, FIST lookup).
+  * IST training = iterative backward slice via RDT, in RENAME.
+  * FIST training = Set counter at A-Q head, Reset counter at C-Q head,
+    in IQ::scheduleReadyInsts (ffUpdateHeadCounters).
+  * Issue: only the HEAD of each queue can issue; priority B > C > A,
+    issueWidth total; a head with no free FU / not ready just stops its
+    own queue (others still issue).  FU pool is shared by the 3 queues.
+  * Wakeup (dependGraph / markSrcRegReady) is unchanged; it only sets
+    DynInst::ffReady instead of pushing into per-OpClass heaps.
+
+---------------------------------------------------------------------
+NEW FILES
+---------------------------------------------------------------------
+freeflow.hh   (header only, no SConscript change)
+   + enum FFQueueId {FF_AQ, FF_BQ, FF_CQ}
+   + PCTagCache : LRU set-assoc tag array (IST, FIST: 128 entry 2-way)
+   + RDT        : phys-reg flatIndex -> last producer PC (grows on demand)
+   + FreeflowTables : enable, ist, fist, rdt, threshold=6, 3-bit counters,
+                      setCounter/resetCounter (+ seq of tracked head)
+FreeflowConfig.py   example python: 3 IQUnits sharing ONE FUPool, width 2.
+                    (not in SConscript; import it from your run script)
+modified.txt  this file.
+
+---------------------------------------------------------------------
+dyn_inst.hh
+---------------------------------------------------------------------
+ + uint8_t ffQueue = 0;   queue chosen at decode (0=A,1=B,2=C)
+ + bool    ffReady = false; operands ready -> may issue from queue head
+
+cpu.hh
+ + #include "cpu/o3/freeflow.hh"
+ + public member  FreeflowTables freeflow;   (shared by decode/rename/IQ)
+
+decode.cc / decode.hh
+ + #include cpu.hh, freeflow.hh
+ + in decodeInsts(): steering block.
+     memref / mem barrier / IST hit -> B ; FIST hit -> C ; else A
+     (key = pcState().instAddr(); micro-ops of one macro-op share a key)
+ + stat decode.ffSteered::{AQ,BQ,CQ}
+
+rename.cc
+ + after renameDestRegs(): RDT/IST training.
+     if inst is memref OR already in IST: for each src phys reg, look up
+        RDT producer PC and insert it in IST   (iterative backward slice)
+     then RDT[dest phys] = this PC.
+ NOTE: for stores ALL sources (incl. store data) are treated as address
+       sources -> IST can be over-inclusive.  ISA-specific refinement TODO.
+
+inst_queue.hh
+ - REMOVED: struct PqCompare, ReadyInstQueue typedef, readyInsts[],
+            ListOrderEntry, listOrder, ListOrderIt, queueOnList[],
+            readyIt[], addToOrderList(), moveToYoungerInst()
+ + ADDED  : std::list<DynInstPtr> ffQueues[3];
+            ffEnqueue(), ffEnqueueSorted(), ffMarkReady(),
+            ffTryIssue(), ffUpdateHeadCounters(), isQueueFull(inst)
+ + stats  : ffIssued[3], ffHeadBlocked[3], ffFistInserts, ffFistInvalidates
+
+inst_queue.cc
+ - REMOVED: addToOrderList(), moveToYoungerInst(), PqCompare::operator(),
+            oldest-first listOrder scheduling loop, readyInsts pushes in
+            addIfReady()/addReadyMemInst(), listOrder dump in dumpLists()
+ * CHANGED:
+   findIQ(inst)          -> iqs[inst->ffQueue] (per-queue capacity;
+                            iqs[0]=A, [1]=B, [2]=C; fewer IQUnits alias
+                            the last one)
+   numFreeEntries(inst)  -> free slots of THAT queue only
+   hasReadyInsts()       -> any queue head has ffReady
+   resetState()          -> clears 3 queues + counters
+   insert()/insertNonSpec() -> ffEnqueue() (push_back to steered queue)
+                            (insertBarrier goes through insertNonSpec)
+   addIfReady()          -> ffMarkReady()  (mem insts still via memDepUnit)
+   addReadyMemInst()     -> ffEnqueueSorted()+ffMarkReady(); re-inserts
+                            replayed/blocked/deferred mem insts at their
+                            program-order slot (they left the queue when
+                            they issued).  Skips squashed insts.
+   scheduleReadyInsts()  -> NEW: ffUpdateHeadCounters(); for q in
+                            [B,C,A]: while width left: head squashed->pop;
+                            head !ffReady->stop; ffTryIssue fail->stop.
+                            C-Q issue with resetCounter<6 -> FIST.invalidate
+   squash()              -> remove_if on the 3 queues (tid, seq>squashed),
+                            counters reset
+ + NEW functions: see header list above (FU alloc code moved from the old
+   loop into ffTryIssue(), logic unchanged).
+
+iew.cc / iew.hh
+ + stat iew.ffQueueFullEvents::{AQ,BQ,CQ}
+ * dispatch: on IQ full also counts which queue was full (full stall of
+   dispatch is still in-order -> head-of-line blocking, as in hardware)
+ * checkStall(): blocked state now ends when the queue needed by the OLDEST
+   waiting (skid buffer) instruction has space, not when the sum of all
+   queues is non-full.
+
+NOT CHANGED (on purpose)
+ - memDepUnit / store sets / LSQ violation detection: kept (safety net;
+   in-order B-Q makes violations rare but harmless).
+ - rename IQ-free-entry accounting: still the SUM of the 3 queues
+   (optimistic); real stall is in IEW dispatch via per-queue check.
+ - commit.cc, rob.cc, lsq*.cc, fetch/bac/ftq: untouched.
+
+---------------------------------------------------------------------
+FAULT-TOLERANCE / CORRECTNESS ARGUMENTS
+---------------------------------------------------------------------
+ 1. Deadlock freedom: producers are always older than consumers, so the
+    oldest unissued instruction has all producers issued and sits at the
+    head of its queue -> it can always eventually issue.
+ 2. Squash: queues are filtered by (tid, seqNum); IQUnit counts are fixed
+    by the existing doSquash()/clearInIQ path.
+ 3. Non-spec / barriers: sit in their queue (blocking it) until commit
+    calls scheduleNonSpec().
+ 4. Replays (cache blocked, TLB walk, reschedule): re-enter B-Q sorted.
+ 5. FIST/IST are only hints: a wrong steer costs performance, never
+    correctness (commit is still in order through the ROB).
+
+---------------------------------------------------------------------
+KNOWN LIMITATIONS / THINGS TO CHECK FIRST WHEN DEBUGGING
+---------------------------------------------------------------------
+ * Not compiled.  Likely first errors: missing includes
+   (<algorithm> in inst_queue.cc added; check cpu.hh in inst_queue.cc),
+   Vector stat .flags/.subname usage, `statistics::total` flag spelling.
+ * Config must give 3 IQUnits sharing ONE FUPool (see FreeflowConfig.py).
+   With separate pools each queue gets its own FUs (not the paper).
+ * Latency counters count only cycles with head NOT ready (FU-busy and
+   issue-width stalls are excluded) ; counters saturate at 7.
+ * Non-speculative A-Q heads are excluded from FIST training.
+ * RDT is not repaired on squash (stale producer PCs only affect IST
+   quality).  IST/FIST are not per-thread (SMT shares them).
+ * Memory ops dispatched in B-Q go through memDepUnit; a load held there
+   by a predicted store dependence blocks B-Q (in-order) until woken.
+ * Rename still sizes IQ by sum of queues; if skid buffers grow large,
+   make Rename::calcFreeIQEntries per-queue.
+ * Debug: --debug-flags=IQ,IEW,Decode ; stats: system.cpu.iq.ffIssued,
+   ffHeadBlocked, ffFistInserts/Invalidates, decode.ffSteered,
+   iew.ffQueueFullEvents.
