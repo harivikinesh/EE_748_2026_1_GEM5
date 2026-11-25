@@ -709,7 +709,7 @@ Decode::decodeInsts(ThreadID tid)
             uint8_t q = FF_AQ;
             if (ff.enable) {
                 const Addr pc = inst->pcState().instAddr();
-                if (inst->isMemRef() || inst->isMemBarrier() ||
+                if (inst->isMemRef() || inst->isFullMemBarrier() ||
                     inst->isReadBarrier() || inst->isWriteBarrier() ||
                     ff.ist.lookup(pc)) {
                     q = FF_BQ;
