@@ -2,8 +2,8 @@
 # Distributed under the repository LICENSE.
 set -euo pipefail
 
-policies=(LRURP LRURP LRURP LRURP)
-for i in 0 1 2 3; do
+policies=(LRURP LRURP LRURP)
+for i in 0 1 2; do
   if (($# == 0)) || [[ $1 == -* ]]; then
     break
   fi
@@ -19,5 +19,4 @@ exec python3 "$SCRIPT_DIR/run_benchmarks.py" \
   --l1i-replacement-policy "${policies[0]}" \
   --l1d-replacement-policy "${policies[1]}" \
   --l2-replacement-policy "${policies[2]}" \
-  --l3-replacement-policy "${policies[3]}" \
   --jobs "${MAX_JOBS:-$DEFAULT_JOBS}" "$@"

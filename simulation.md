@@ -21,17 +21,14 @@ This md files list the instructions to run the simulation for the course work EE
 
 The above will run all the benchmarks parallely in singleshot considering the simpoints that are set in the `config/ee748/run_benchmarks.py` file.
 
-The wrapper accepts up to four positional policies, in the order **L1I, L1D,
-L2, L3**. Any omitted trailing policies default to `LRURP`. From
+The Assignment 2 configuration has no L3. The wrapper accepts up to three
+positional policies, in the order **L1I, L1D, L2**. Any omitted trailing
+policies default to `LRURP`. From
 `gem5/configs/ee748/`:
 
 ```sh
-# Run all benchmarks with a different L3 policy.
-./run_multiple_parallel.sh LRURP LRURP LRURP LRUSLOWRP \
-    --output-root ../../../gem5_out/lru_slow
-
 # Run selected benchmarks and preview the commands without running them.
-./run_multiple_parallel.sh LRURP LRURP LRURP LRU1RP \
+./run_multiple_parallel.sh LRURP LRURP LRU1RP \
     --output-root ../../../gem5_out/lru1 --dry-run astar mcf
 ```
 
@@ -52,9 +49,9 @@ independently in either SE configuration or through the batch wrapper:
 ```
 
 Named policy options override positional values. Put benchmark names after an
-option (such as `--dry-run`) or after all four policy arguments, so they are
+option (such as `--dry-run`) or after all three policy arguments, so they are
 not mistaken for policy names. A single positional policy now selects L1I,
-not L3. Policy names must be concrete gem5 replacement policies; some require
+and policy names must be concrete gem5 replacement policies; some require
 additional parameters and cannot be configured by name alone.
 
 1. Wait for the simulation to complete, if there are errors check in the `gem5_out` folder `run.log` file per benchmark.
@@ -65,6 +62,26 @@ additional parameters and cannot be configured by name alone.
     cd gem5/
     python3 configs/ee748/plot.py
     ```
+
+### Assignment 2 model
+
+Both SE scripts use a 2 GHz, two-wide O3 core with a 32-entry ROB and a
+local/global `TournamentBP`. The three IntAlu-capable units approximate two
+integer units plus a branch unit: x86 branches share the IntAlu op class, so
+gem5 cannot enforce a dedicated branch unit from configuration alone. The
+single FP unit also handles SIMD and other non-integer operations; one shared
+load/store unit handles memory operations. The 3-cycle commit-to-fetch delay is
+an approximation toward the specified 9-cycle branch penalty, not a fixed or
+calibrated misprediction penalty; it affects other commit-to-fetch signals too.
+
+The L1D stride prefetcher uses a 16-entry fully associative PC table, one
+prefetch per prediction, and trains on accesses. This approximates 16 tracked
+streams; it is not a dedicated stream-buffer model. L1I and L2 prefetchers are
+disabled. L1I latency and MSHRs default to 4 cycles and 8, respectively.
+
+```sh
+build/X86/gem5.opt configs/ee748/se_run.py
+```
 
 ### Benchmark Notes
 
