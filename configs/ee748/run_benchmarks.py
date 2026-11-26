@@ -33,6 +33,7 @@ parser.add_argument(
     action="store_true",
     help="Run the Freeflow core instead of the baseline O3 core",
 )
+parser.add_argument("--cpu-type", choices=["o3", "minor"])
 parser.add_argument("--rob-entries", type=int)
 parser.add_argument("--ff-queue-entries", type=int)
 parser.add_argument("--dry-run", action="store_true")
@@ -138,6 +139,8 @@ def run(name):
         policy = getattr(args, f"{level}_replacement_policy")
         if policy is not None:
             command += [f"--{level}-replacement-policy", policy]
+    if args.cpu_type is not None:
+        command += ["--cpu-type", args.cpu_type]
     if args.freeflow:
         command.append("--freeflow")
     if args.rob_entries is not None:

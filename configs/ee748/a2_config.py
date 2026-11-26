@@ -12,6 +12,7 @@ from m5.objects import (
     IntMultDiv,
     IQUnit,
     Matrix_Unit,
+    MinorDefaultFUPool,
     OpDesc,
     PredALU,
     RdWrPort,
@@ -175,9 +176,37 @@ def configure_o3(core, freeflow=False, ff_queue_entries=21, rob_entries=64):
         )
     else:
         core.instQueues = [IQUnit(numEntries=32, fuPool=pool)]
-    core.branchPred = BranchPredictor(
+    core.branchPred = make_branch_predictor()
+    core.commitToFetchDelay = 1
+
+
+def make_branch_predictor():
+    """Hybrid local/global (tournament) predictor shared by all cores."""
+    return BranchPredictor(
         conditionalBranchPred=TournamentBP(),
         btb=SimpleBTB(numEntries=4096),
         ras=ReturnAddrStack(numEntries=32),
     )
-    core.commitToFetchDelay = 1
+
+
+def add_cpu_type_arg(parser):
+    parser.add_argument(
+        "--cpu-type",
+        choices=["o3", "minor"],
+        default="o3",
+        help="Detailed core model: out-of-order (o3) or in-order (minor)",
+    )
+
+
+def configure_minor(core):
+    """2-wide in-order MinorCPU with the same FU mix and predictor as O3."""
+    core.fetch2InputBufferSize = 2
+    core.decodeInputWidth = 2
+    core.executeInputWidth = 2
+    core.executeIssueLimit = 2
+    core.executeCommitLimit = 2
+    core.executeMemoryIssueLimit = 1
+    core.executeMemoryCommitLimit = 1
+    # 2 int ALUs (+ mul/div), 1 FP/SIMD, 1 load/store (branches use int ALU)
+    core.executeFuncUnits = MinorDefaultFUPool()
+    core.branchPred = make_branch_predictor()

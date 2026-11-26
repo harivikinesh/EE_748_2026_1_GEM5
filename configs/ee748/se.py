@@ -4,7 +4,9 @@ from pathlib import Path
 
 from a2_config import (
     Assignment2CacheHierarchy,
+    add_cpu_type_arg,
     add_freeflow_args,
+    configure_minor,
     configure_o3,
     make_memory,
 )
@@ -113,6 +115,7 @@ parser.add_argument(
     "--library-path", help="Library path for the simulated binary"
 )
 add_freeflow_args(parser)
+add_cpu_type_arg(parser)
 args = parser.parse_args()
 if (
     args.fastforward_insts < 0
@@ -160,11 +163,22 @@ switchable_cores = {
         for i in range(args.num_cores)
     ],
     "o3": [
-        SimpleCore(cpu_type=CPUTypes.O3, core_id=i, isa=ISA.X86)
+        SimpleCore(
+            cpu_type=(
+                CPUTypes.MINOR if args.cpu_type == "minor" else CPUTypes.O3
+            ),
+            core_id=i,
+            isa=ISA.X86,
+        )
         for i in range(args.num_cores)
     ],
 }
+if args.cpu_type == "minor" and args.freeflow:
+    parser.error("--freeflow requires --cpu-type o3")
 for core in switchable_cores["o3"]:
+    if args.cpu_type == "minor":
+        configure_minor(core.get_simobject())
+        continue
     configure_o3(
         core.get_simobject(),
         freeflow=args.freeflow,
