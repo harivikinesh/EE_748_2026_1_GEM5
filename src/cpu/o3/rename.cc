@@ -397,7 +397,19 @@ Rename::squash(const InstSeqNum &squash_seq_num, ThreadID tid)
 
             serializeInst[tid] = NULL;
         }
+    } else if (serializeInst[tid] &&
+               serializeInst[tid]->seqNum > squash_seq_num) {
+        // serializeInst points to a flushed instruction but renameStatus
+        // is not SerializeStall.
+        DPRINTF(Rename,
+                "[tid:%i] [squash sn:%llu] "
+                "Clearing flushed serializeInst with seqNum %llu\n",
+                tid, squash_seq_num, serializeInst[tid]->seqNum);
+        serializeInst[tid] = NULL;
     }
+
+    // Do not mark flushed instructions as serializing after a squash.
+    serializeOnNextInst[tid] = false;
 
     // Set the status to Squashing.
     renameStatus[tid] = Squashing;
@@ -753,7 +765,7 @@ Rename::renameInsts(ThreadID tid)
         {
             FreeflowTables &ff = cpu->freeflow;
             if (ff.enable) {
-                const Addr pc = inst->pcState().instAddr();
+                const Addr pc = ffKey(inst->pcState());
                 if (inst->isMemRef() || ff.ist.contains(pc)) {
                     for (int i = 0; i < inst->numSrcRegs(); ++i) {
                         PhysRegIdPtr src = inst->renamedSrcIdx(i);

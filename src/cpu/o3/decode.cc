@@ -708,7 +708,7 @@ Decode::decodeInsts(ThreadID tid)
             FreeflowTables &ff = cpu->freeflow;
             uint8_t q = FF_AQ;
             if (ff.enable) {
-                const Addr pc = inst->pcState().instAddr();
+                const Addr pc = ffKey(inst->pcState());
                 if (inst->isMemRef() || inst->isFullMemBarrier() ||
                     inst->isReadBarrier() || inst->isWriteBarrier() ||
                     ff.ist.lookup(pc)) {

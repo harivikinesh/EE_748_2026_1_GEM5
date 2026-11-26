@@ -28,6 +28,13 @@ parser.add_argument("--detailed-insts", type=int, default=50_000_000)
 parser.add_argument("--l1i-replacement-policy")
 parser.add_argument("--l1d-replacement-policy")
 parser.add_argument("--l2-replacement-policy")
+parser.add_argument(
+    "--freeflow",
+    action="store_true",
+    help="Run the Freeflow core instead of the baseline O3 core",
+)
+parser.add_argument("--rob-entries", type=int)
+parser.add_argument("--ff-queue-entries", type=int)
 parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
 if min(args.jobs, args.detailed_insts) < 1:
@@ -131,6 +138,12 @@ def run(name):
         policy = getattr(args, f"{level}_replacement_policy")
         if policy is not None:
             command += [f"--{level}-replacement-policy", policy]
+    if args.freeflow:
+        command.append("--freeflow")
+    if args.rob_entries is not None:
+        command += ["--rob-entries", str(args.rob_entries)]
+    if args.ff_queue_entries is not None:
+        command += ["--ff-queue-entries", str(args.ff_queue_entries)]
     if name == "gamess":
         library = REPO.parent / "legacy-runtime/usr/lib/x86_64-linux-gnu"
         if not args.dry_run and not (library / "libgfortran.so.3").is_file():

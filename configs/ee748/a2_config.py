@@ -115,12 +115,12 @@ def add_freeflow_args(parser):
     parser.add_argument(
         "--rob-entries",
         type=int,
-        default=32,
+        default=64,
         help="ROB / scoreboard entries (applies to baseline AND Freeflow)",
     )
 
 
-def configure_o3(core, freeflow=False, ff_queue_entries=21, rob_entries=32):
+def configure_o3(core, freeflow=False, ff_queue_entries=21, rob_entries=64):
     core.fetchWidth = 2
     core.decodeWidth = 2
     core.renameWidth = 2

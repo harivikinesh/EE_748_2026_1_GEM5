@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "arch/generic/pcstate.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
 
@@ -121,6 +122,16 @@ class PCTagCache
     std::vector<Way> ways;
     uint64_t clock;
 };
+
+/**
+ * IST/FIST/RDT key. x86 micro-ops of one macro-op share instAddr(), so the
+ * micro-op index is folded in to keep their steering independent.
+ */
+inline Addr
+ffKey(const PCStateBase &pc)
+{
+    return (pc.instAddr() << 4) | (pc.microPC() & 0xf);
+}
 
 /** Register Dependency Table: last writer PC of every physical register. */
 class RDT
