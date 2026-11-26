@@ -75,17 +75,16 @@ class Assignment2CacheHierarchy(PrivateL1PrivateL2CacheHierarchy):
                 cache.mshrs = mshrs
                 cache.replacement_policy = policy()
 
-
-#            caches[0].prefetcher = NULL
-#            caches[1].prefetcher = StridePrefetcher(
-#                table_entries="16",
-#                table_assoc=16,
-#                table_replacement_policy=LRURP(),
-#                use_requestor_id=False,
-#                prefetch_on_access=True,
-#                degree=1,
-#            )
-#            caches[2].prefetcher = NULL
+            caches[0].prefetcher = NULL
+            caches[1].prefetcher = StridePrefetcher(
+                table_entries="16",
+                table_assoc=16,
+                table_replacement_policy=LRURP(),
+                use_requestor_id=False,
+                prefetch_on_access=True,
+                degree=1,
+            )
+            caches[2].prefetcher = NULL
 
 
 def make_memory(args):
@@ -135,7 +134,7 @@ def configure_o3(core):
     core.instQueues = [IQUnit(numEntries=32, fuPool=pool)]
     core.branchPred = BranchPredictor(
         conditionalBranchPred=TournamentBP(),
-        btb=SimpleBTB(numEntries=4096),
-        ras=ReturnAddrStack(numEntries=32),
+        btb=SimpleBTB(numEntries=512),
+        ras=ReturnAddrStack(numEntries=16),
     )
     core.commitToFetchDelay = 1
