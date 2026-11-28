@@ -112,6 +112,10 @@ parser.add_argument("--stdin-file", help="File supplied to benchmark stdin")
 parser.add_argument(
     "--library-path", help="Library path for the simulated binary"
 )
+oracle = parser.add_mutually_exclusive_group()
+oracle.add_argument("--branch-record-trace", help="Record committed branches")
+oracle.add_argument("--branch-replay-trace", help="Replay committed branches")
+parser.add_argument("--branch-trace-tail", type=int, default=0)
 args = parser.parse_args()
 if (
     args.fastforward_insts < 0
@@ -128,6 +132,18 @@ if args.num_cores < 1:
     parser.error("--num-cores must be positive")
 if args.input_file and args.inputs:
     parser.error("Use either --inputs or --input-file")
+if (
+    args.branch_record_trace or args.branch_replay_trace
+) and args.num_cores != 1:
+    parser.error("The branch oracle requires one core")
+if args.branch_record_trace and Path(args.branch_record_trace).exists():
+    parser.error("Branch trace output already exists")
+if args.branch_replay_trace and not Path(args.branch_replay_trace).is_file():
+    parser.error("Branch trace input does not exist")
+if (args.branch_record_trace and args.branch_trace_tail <= 0) or (
+    not args.branch_record_trace and args.branch_trace_tail != 0
+):
+    parser.error("Recording requires a positive --branch-trace-tail")
 # --------------------------------------------------------------------------------------------------------------------
 # Color codes for terminal output
 BOLD_YELLOW = "\033[1;93m"
@@ -205,6 +221,8 @@ o3.branchPred = BranchPredictor(
     conditionalBranchPred=TAGE_SC_L_8KB(),
     btb=SimpleBTB(numEntries=4096),
     ras=ReturnAddrStack(numEntries=32),
+    oracleRecord=args.branch_record_trace or "",
+    oracleReplay=args.branch_replay_trace or "",
 )
 if args.fastforward_insts > 0:
     starting_cores = "atomic"
@@ -259,6 +277,9 @@ board.set_se_binary_workload(
 
 # Simulator flow setup
 # ----------------------------------------------------------------------------------------------------
+simulation_completed = False
+
+
 def exit_event_handler():  # This function must be defined before defining the simulator as the simulator will call this function on exit events to decide what to do next
     """
     Generator used by Simulator.on_exit_event for ExitEvent.MAX_INSTS.
@@ -268,6 +289,7 @@ def exit_event_handler():  # This function must be defined before defining the s
       2) TIMING (warmup)       -> switch to O3
       3) O3 (detailed)         -> stop
     """
+    global simulation_completed
     # 1) Fast-forward completed (ATOMIC)
     core_type = processor.get_cores()[0].get_type()
     if args.fastforward_insts > 0:
@@ -301,9 +323,18 @@ def exit_event_handler():  # This function must be defined before defining the s
     print(
         f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (detailed).{RESET}"
     )
+    if args.branch_record_trace:
+        # Preserve the measured baseline before recording fetch-ahead slack.
+        m5.stats.dump()
+        simulator.schedule_max_insts(args.branch_trace_tail)
+        yield False
+        print(f"{BOLD_YELLOW}Branch trace tail completed.{RESET}")
     print(
         f"{BOLD_GREEN}Success: All three-phases of simulation completed!{RESET}"
     )
+    if args.branch_record_trace or args.branch_replay_trace:
+        o3.branchPred.finishOracleTrace()
+    simulation_completed = True
     yield True  # exit simulation
 
 
@@ -331,4 +362,12 @@ else:
     simulator.schedule_max_insts(args.warmup_insts)
 print(f"{BOLD_BLUE}Starting the simulation!{RESET}")
 simulator.run()
+if (
+    args.branch_record_trace or args.branch_replay_trace
+) and not simulation_completed:
+    raise RuntimeError(
+        "Branch oracle simulation ended before the detailed instruction "
+        "limit: "
+        f"{simulator.get_last_exit_event_cause()}"
+    )
 # --------------------------------------------------

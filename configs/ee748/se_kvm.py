@@ -117,6 +117,10 @@ parser.add_argument("--stdin-file", help="File supplied to benchmark stdin")
 parser.add_argument(
     "--library-path", help="Library path for the simulated binary"
 )
+oracle = parser.add_mutually_exclusive_group()
+oracle.add_argument("--branch-record-trace", help="Record committed branches")
+oracle.add_argument("--branch-replay-trace", help="Replay committed branches")
+parser.add_argument("--branch-trace-tail", type=int, default=0)
 args = parser.parse_args()
 if (
     args.fastforward_insts < 0
@@ -131,6 +135,14 @@ if args.num_cores != 1:
     parser.error("Phase instruction positions require --num-cores=1")
 if args.input_file and args.inputs:
     parser.error("Use either --inputs or --input-file")
+if args.branch_record_trace and Path(args.branch_record_trace).exists():
+    parser.error("Branch trace output already exists")
+if args.branch_replay_trace and not Path(args.branch_replay_trace).is_file():
+    parser.error("Branch trace input does not exist")
+if (args.branch_record_trace and args.branch_trace_tail <= 0) or (
+    not args.branch_record_trace and args.branch_trace_tail != 0
+):
+    parser.error("Recording requires a positive --branch-trace-tail")
 # --------------------------------------------------------------------------------------------------------------------
 # Color codes for terminal output
 BOLD_YELLOW = "\033[1;93m"
@@ -214,6 +226,8 @@ o3.branchPred = BranchPredictor(
     conditionalBranchPred=TAGE_SC_L_8KB(),
     btb=SimpleBTB(numEntries=4096),
     ras=ReturnAddrStack(numEntries=32),
+    oracleRecord=args.branch_record_trace or "",
+    oracleReplay=args.branch_replay_trace or "",
 )
 
 if args.fastforward_insts > 0:
@@ -360,7 +374,15 @@ def exit_event_handler():
     print(
         f"{BOLD_YELLOW}Simulated {actual_sim_insts} instructions on {core_type} (detailed)."
     )
+    if args.branch_record_trace:
+        # Preserve the measured baseline before recording fetch-ahead slack.
+        m5.stats.dump()
+        simulator.schedule_max_insts(args.branch_trace_tail)
+        yield False
+        print(f"{BOLD_YELLOW}Branch trace tail completed.{RESET}")
     print(f"{BOLD_GREEN}Simulation phases completed.{RESET}")
+    if args.branch_record_trace or args.branch_replay_trace:
+        o3.branchPred.finishOracleTrace()
     simulation_completed = True
     yield True
 

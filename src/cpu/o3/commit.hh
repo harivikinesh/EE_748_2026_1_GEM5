@@ -61,6 +61,11 @@ namespace gem5
 
 struct BaseO3CPUParams;
 
+namespace branch_prediction
+{
+class BPredUnit;
+}
+
 namespace o3
 {
 
@@ -345,6 +350,8 @@ class Commit
   private:
     /** Pointer to O3CPU. */
     CPU *cpu;
+
+    branch_prediction::BPredUnit *branchPred;
 
     /** Vector of all of the threads. */
     std::vector<ThreadState *> thread;

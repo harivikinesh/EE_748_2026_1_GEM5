@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Plot and export O3 IPC, L3 MPKI/MPKA, and cache hit rates."""
+"""Report O3 cache metrics or committed branch prediction statistics."""
 
 import argparse
+import configparser
 import csv
+import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -18,9 +21,26 @@ CACHE_STATS = {
     for level in ("l1i", "l1d", "l2", "l3")
 }
 OUTPUT_DIR = Path(__file__).resolve().parent / "results"
+BRANCH_STAT = "board.processor.o3.core.branchPred"
+BRANCH_TYPES = (
+    "NoBranch",
+    "Return",
+    "CallDirect",
+    "CallIndirect",
+    "DirectCond",
+    "DirectUncond",
+    "IndirectCond",
+    "IndirectUncond",
+)
+BRANCH_GROUPS = {
+    "Conditional": ("DirectCond", "IndirectCond"),
+    "Unconditional": ("DirectUncond", "IndirectUncond"),
+    "Calls": ("CallDirect", "CallIndirect"),
+    "All": BRANCH_TYPES,
+}
 
 
-def read_stats(stats_file):
+def read_stats(stats_file, first_dump=False):
     values = {}
     in_dump = False
     saw_dump = False
@@ -33,13 +53,25 @@ def read_stats(stats_file):
                 continue
             if "End Simulation Statistics" in line:
                 in_dump = False
+                if first_dump:
+                    return values
                 continue
             fields = line.split()
             if fields and (not saw_dump or in_dump):
                 values[fields[0]] = fields[1] if len(fields) > 1 else ""
     if in_dump:
         raise ValueError("final statistics dump is incomplete")
+    if first_dump:
+        raise ValueError("measurement statistics dump is missing")
     return values
+
+
+def uses_first_dump(experiment):
+    timing_file = experiment / "batch-timing.json"
+    if not timing_file.exists():
+        return False
+    data = json.loads(timing_file.read_text())
+    return data.get("oracle_mode") == "record"
 
 
 def stat_value(stats, name):
@@ -52,6 +84,123 @@ def stat_value(stats, name):
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"invalid value for {name}: {value}")
     return value
+
+
+def branch_counts(stats):
+    counts = {}
+    for branch_type in BRANCH_TYPES:
+        values = []
+        for stat in ("committed", "mispredicted"):
+            name = f"{BRANCH_STAT}.{stat}_0::{branch_type}"
+            value = stat_value(stats, name)
+            if not value.is_integer():
+                raise ValueError(f"{name} is not an integer: {value}")
+            values.append(int(value))
+        if values[1] > values[0]:
+            raise ValueError(f"{branch_type}: mispredictions exceed branches")
+        counts[branch_type] = tuple(values)
+
+    for group, members in BRANCH_GROUPS.items():
+        counts[group] = tuple(
+            sum(counts[member][index] for member in members)
+            for index in (0, 1)
+        )
+
+    for index, stat in enumerate(("committed", "mispredicted")):
+        name = f"{BRANCH_STAT}.{stat}_0::total"
+        if stat_value(stats, name) != counts["All"][index]:
+            raise ValueError(f"{name} does not match the branch type counts")
+    return counts
+
+
+def report_branches(experiment, experiment_name):
+    rows = []
+    failed = False
+    timing_file = experiment / "batch-timing.json"
+    if timing_file.exists():
+        try:
+            batch = json.loads(timing_file.read_text())
+            names = batch["benchmarks"]
+            if (
+                batch["status"] != "finished"
+                or not isinstance(names, list)
+                or not names
+                or any(
+                    not isinstance(name, str)
+                    or name in ("", ".", "..")
+                    or Path(name).name != name
+                    for name in names
+                )
+                or len(set(names)) != len(names)
+            ):
+                raise ValueError("invalid or unfinished batch")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"{timing_file}: {exc}") from exc
+        benchmarks = [experiment / name for name in sorted(names)]
+    else:
+        benchmarks = sorted(
+            path for path in experiment.iterdir() if path.is_dir()
+        )
+    for benchmark in benchmarks:
+        try:
+            exit_code = (benchmark / "exit-code.txt").read_text().strip()
+            if exit_code != "0":
+                raise ValueError(f"simulation exit code is {exit_code!r}")
+            log = (benchmark / "run.log").read_text()
+            if not re.search(
+                r"Simulated .* instructions on .+ \(detailed\)", log
+            ):
+                raise ValueError(
+                    "detailed phase completion not found in run.log"
+                )
+            counts = branch_counts(
+                read_stats(
+                    benchmark / "stats.log",
+                    first_dump=uses_first_dump(experiment),
+                )
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Warning: {benchmark}: {exc}", file=sys.stderr)
+            failed = True
+            continue
+
+        print(f"\n{benchmark.name}: committed branch predictions")
+        print(f"{'Type':<16} {'Branches':>12} {'Misses':>12} {'Miss %':>10}")
+        for branch_type, (total, missed) in counts.items():
+            rate = 100 * missed / total if total else None
+            rate_text = f"{rate:.2f}" if rate is not None else "N/A"
+            print(
+                f"{branch_type:<16} {total:>12} {missed:>12} {rate_text:>10}"
+            )
+            rows.append(
+                (
+                    benchmark.name,
+                    branch_type,
+                    total,
+                    missed,
+                    rate if rate is not None else "",
+                )
+            )
+
+    if not rows:
+        raise ValueError(f"No valid branch statistics found in {experiment}")
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output = OUTPUT_DIR / f"{experiment_name}_branch_stats.csv"
+    with output.open("w", newline="") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(
+            (
+                "benchmark",
+                "branch_type",
+                "committed",
+                "mispredicted",
+                "misprediction_percent",
+            )
+        )
+        writer.writerows(rows)
+    print(f"\nSaved branch statistics to {output}")
+    return failed
 
 
 def l3_counts(stats):
@@ -105,12 +254,183 @@ def calculate_metric(stats, metric):
     return 1000 * misses / accesses
 
 
+def get_pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def report_speedup(baseline, experiment, experiment_name):
+    def batch(root):
+        data = json.loads((root / "batch-timing.json").read_text())
+        if data["status"] != "finished" or data["batch_exit_code"] != 0:
+            raise ValueError(f"{root}: batch did not finish successfully")
+        return data
+
+    reference = batch(baseline)
+    replay = batch(experiment)
+    if (
+        reference["oracle_mode"] != "record"
+        or replay["oracle_mode"] != "replay"
+    ):
+        raise ValueError(
+            "Expected a trace-recording baseline and an oracle replay"
+        )
+    if reference["configuration"] != replay["configuration"]:
+        raise ValueError("Baseline and oracle configurations differ")
+    if (
+        not isinstance(reference["benchmarks"], list)
+        or not isinstance(replay["benchmarks"], list)
+        or not replay["benchmarks"]
+        or len(set(reference["benchmarks"])) != len(reference["benchmarks"])
+        or len(set(replay["benchmarks"])) != len(replay["benchmarks"])
+        or set(reference["benchmarks"]) != set(replay["benchmarks"])
+    ):
+        raise ValueError("Baseline and oracle benchmark sets differ")
+
+    rows = []
+    for name in sorted(replay["benchmarks"]):
+        if (
+            not isinstance(name, str)
+            or name in ("", ".", "..")
+            or (Path(name).name != name)
+        ):
+            raise ValueError("Invalid benchmark name in batch metadata")
+        trace_paths = []
+        for root, parameter in (
+            (baseline, "oracleRecord"),
+            (experiment, "oracleReplay"),
+        ):
+            config = configparser.ConfigParser(interpolation=None)
+            with (root / name / "config.ini").open() as config_file:
+                config.read_file(config_file)
+            trace_paths.append(config[BRANCH_STAT][parameter])
+        expected = (
+            Path(replay["oracle_trace_root"]) / name / "branch-trace.txt"
+        )
+        if (
+            not trace_paths[0]
+            or trace_paths[0] != trace_paths[1]
+            or Path(trace_paths[0]) != expected
+        ):
+            raise ValueError(
+                f"{name}: replay did not use this baseline's trace"
+            )
+
+        results = []
+        for root, data in ((baseline, reference), (experiment, replay)):
+            path = root / name
+            if (
+                data["exit_codes"].get(name) != 0
+                or (path / "exit-code.txt").read_text().strip() != "0"
+            ):
+                raise ValueError(f"{path}: simulation did not succeed")
+            log = (path / "run.log").read_text()
+            if not re.search(
+                r"Simulated .* instructions on .+ \(detailed\)", log
+            ):
+                raise ValueError(f"{path}: detailed phase did not complete")
+            stats = read_stats(path / "stats.log", first_dump=root == baseline)
+            results.append(stats)
+        base_stats, oracle_stats = results
+        if "Replayed " not in log:
+            raise ValueError(f"{experiment / name}: oracle did not finalize")
+        if branch_counts(oracle_stats)["All"][1] != 0:
+            raise ValueError(f"{name}: oracle has committed branch misses")
+        corrections = stat_value(
+            oracle_stats, f"{BRANCH_STAT}.corrected_0::total"
+        )
+        if not corrections.is_integer():
+            raise ValueError(f"{name}: invalid branch correction count")
+        corrections = int(corrections)
+        base_insts = stat_value(base_stats, INST_STAT)
+        if base_insts == 0 or base_insts != stat_value(
+            oracle_stats, INST_STAT
+        ):
+            raise ValueError(f"{name}: committed instruction counts differ")
+        base_ipc = stat_value(base_stats, IPC_STAT)
+        oracle_ipc = stat_value(oracle_stats, IPC_STAT)
+        if base_ipc == 0:
+            raise ValueError(f"{name}: baseline IPC is zero")
+        rows.append(
+            (name, base_ipc, oracle_ipc, oracle_ipc / base_ipc, corrections)
+        )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    csv_output = OUTPUT_DIR / f"{experiment_name}_speedup.csv"
+    with csv_output.open("w", newline="") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(
+            (
+                "benchmark",
+                "baseline_ipc",
+                "oracle_ipc",
+                "speedup",
+                "branch_corrections",
+            )
+        )
+        writer.writerows(rows)
+    for name, base_ipc, oracle_ipc, speedup, corrections in rows:
+        print(
+            f"{name}: {base_ipc:.4f} -> {oracle_ipc:.4f} IPC, "
+            f"{speedup:.4f}x"
+        )
+        if corrections:
+            print(
+                f"Warning: {name}: {corrections} speculative or in-flight "
+                "branch corrections; this is not a no-correction oracle",
+                file=sys.stderr,
+            )
+    print(f"Saved speedup to {csv_output}")
+
+    plt = get_pyplot()
+    fig, ax = plt.subplots(figsize=(max(8, len(rows) * 1.2), 5))
+    positions = range(len(rows))
+    ax.bar(
+        [position - 0.2 for position in positions],
+        [row[1] for row in rows],
+        width=0.4,
+        label="Baseline",
+    )
+    ax.bar(
+        [position + 0.2 for position in positions],
+        [row[2] for row in rows],
+        width=0.4,
+        label="Oracle replay",
+    )
+    ax.set_xticks(list(positions))
+    ax.set_xticklabels([row[0] for row in rows], rotation=45)
+    ax.set_xlabel("Benchmark")
+    ax.set_ylabel("O3 core IPC")
+    ax.set_title("Baseline vs. branch oracle replay")
+    ax.legend()
+    fig.tight_layout()
+    output = OUTPUT_DIR / f"{experiment_name}_ipc_comparison.png"
+    try:
+        fig.savefig(output, dpi=150)
+    finally:
+        plt.close(fig)
+    print(f"Saved IPC comparison to {output}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--results",
         required=True,
         help="experiment folder under RESULTS_ROOT, e.g. baseline",
+    )
+    parser.add_argument(
+        "--branch-stats",
+        action="store_true",
+        help="report committed branch counts and next-PC mispredictions",
+    )
+    parser.add_argument(
+        "--baseline",
+        help="trace-recording baseline folder to compare with this replay",
     )
     args = parser.parse_args()
     if (
@@ -122,6 +442,44 @@ def main():
     experiment = RESULTS_ROOT / args.results
     if not experiment.is_dir():
         parser.error(f"experiment directory not found: {experiment}")
+
+    if args.baseline:
+        if args.branch_stats:
+            parser.error("--baseline and --branch-stats are separate reports")
+        if (
+            args.baseline in ("", ".", "..")
+            or Path(args.baseline).name != args.baseline
+        ):
+            parser.error("--baseline must be a single folder name")
+        try:
+            report_speedup(
+                RESULTS_ROOT / args.baseline, experiment, args.results
+            )
+        except ImportError:
+            parser.exit(
+                1,
+                "Install matplotlib with: python3 -m pip install matplotlib\n",
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            configparser.Error,
+        ) as exc:
+            parser.exit(1, f"Cannot compare results: {exc}\n")
+        return
+
+    if args.branch_stats:
+        try:
+            failed = report_branches(experiment, args.results)
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        if failed:
+            parser.exit(
+                1, "Some benchmark results were invalid; see warnings\n"
+            )
+        return
 
     metrics = {
         metric: {}
@@ -140,7 +498,9 @@ def main():
             continue
         stats_file = benchmark / "stats.log"
         try:
-            stats = read_stats(stats_file)
+            stats = read_stats(
+                stats_file, first_dump=uses_first_dump(experiment)
+            )
         except (OSError, ValueError) as exc:
             print(f"Warning: {stats_file}: {exc}", file=sys.stderr)
             continue
@@ -157,13 +517,11 @@ def main():
         parser.exit(1, f"No valid metrics found in {experiment}\n")
 
     try:
-        import matplotlib
+        plt = get_pyplot()
     except ImportError:
         parser.exit(
             1, "Install matplotlib with: python3 -m pip install matplotlib\n"
         )
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     labels = {

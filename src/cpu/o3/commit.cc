@@ -55,6 +55,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/thread_state.hh"
+#include "cpu/pred/bpred_unit.hh"
 #include "cpu/timebuf.hh"
 #include "debug/Activity.hh"
 #include "debug/Commit.hh"
@@ -104,6 +105,7 @@ Commit::processTrapEvent(ThreadID tid)
 Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
     : commitPolicy(params.smtCommitPolicy),
       cpu(_cpu),
+      branchPred(params.branchPred),
       iewToCommitDelay(params.iewToCommitDelay),
       commitToIEWDelay(params.commitToIEWDelay),
       renameToROBDelay(params.renameToROBDelay),
@@ -118,6 +120,8 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
       avoidQuiesceLiveLock(false),
       stats(_cpu, this)
 {
+    fatal_if(params.decoupledFrontEnd && branchPred->oracleActive(),
+             "Branch oracle requires the coupled O3 front end");
     if (commitWidth > MaxWidth)
         fatal("commitWidth (%d) is larger than compiled limit (%d),\n"
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
@@ -980,6 +984,16 @@ Commit::commitInsts()
         } else {
             set(pc[tid], head_inst->pcState());
 
+            // Stop at an instruction-count event instead of retiring the
+            // remaining commit slots before the simulator handles the event.
+            const auto &inst_events = thread[tid]->comInstEventQueue;
+            const bool oracle_boundary =
+                branchPred->oracleActive() && !head_inst->isNop() &&
+                !head_inst->isInstPrefetch() &&
+                (!head_inst->isMicroop() || head_inst->isLastMicroop()) &&
+                !inst_events.empty() &&
+                inst_events.nextTick() <= thread[tid]->numInst + 1;
+
             // Try to commit the head instruction.
             bool commit_success = commitHead(head_inst, num_committed);
 
@@ -1093,6 +1107,9 @@ Commit::commitInsts()
                 if (!interrupt && avoidQuiesceLiveLock &&
                     onInstBoundary && cpu->checkInterrupts(0))
                     squashAfter(tid, head_inst);
+                if (oracle_boundary) {
+                    break;
+                }
             } else {
                 DPRINTF(Commit, "Unable to commit head instruction PC:%s "
                         "[tid:%i] [sn:%llu].\n",
@@ -1250,6 +1267,10 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
         return false;
     }
 
+    if (head_inst->isControl()) {
+        branchPred->oracleCommit(tid, head_inst->seqNum, head_inst->staticInst,
+                                 head_inst->pcState());
+    }
     updateComInstStats(head_inst);
 
     DPRINTF(Commit,

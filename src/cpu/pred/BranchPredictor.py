@@ -258,8 +258,11 @@ class BranchPredictor(SimObject):
     type = "BranchPredictor"
     cxx_class = "gem5::branch_prediction::BPredUnit"
     cxx_header = "cpu/pred/bpred_unit.hh"
+    cxx_exports = [PyBindMethod("finishOracleTrace")]
 
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
+    oracleRecord = Param.String("", "File for committed x86 branch trace")
+    oracleReplay = Param.String("", "File for x86 branch oracle replay")
     instShiftAmt = Param.Unsigned(
         0,
         "The `instShiftAmt` is intended for fixed size instruction sets "

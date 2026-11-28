@@ -43,6 +43,7 @@
 #define __CPU_PRED_BPRED_UNIT_HH__
 
 #include <deque>
+#include <fstream>
 
 #include "base/statistics.hh"
 #include "base/types.hh"
@@ -79,6 +80,15 @@ class BPredUnit : public SimObject
      * @param params The params object, that has the size of the BP and BTB.
      */
     BPredUnit(const Params &p);
+
+    bool
+    oracleActive() const
+    {
+        return oracleOutput.is_open() || oracleInput.is_open();
+    }
+    void finishOracleTrace();
+    void oracleCommit(ThreadID tid, InstSeqNum seq_num,
+                      const StaticInstPtr &inst, const PCStateBase &pc);
 
     void regProbePoints() override;
 
@@ -310,6 +320,10 @@ class BPredUnit : public SimObject
         /** The PC associated with the sequence number. */
         const Addr pc;
 
+        MicroPC oracleMicroPC = 0;
+        bool oracleMatched = false;
+        std::unique_ptr<PCStateBase> oracleTarget;
+
         /** The branch instrction */
         const StaticInstPtr inst;
 
@@ -454,6 +468,34 @@ class BPredUnit : public SimObject
      * a squash.
      */
     std::vector<std::deque<PredictorHistory *>> predHist;
+
+    struct OracleEntry
+    {
+        Addr pc;
+        MicroPC microPC;
+        unsigned type;
+        bool taken;
+        Addr targetPC;
+        Addr targetNPC;
+        MicroPC targetMicroPC;
+        MicroPC targetNextMicroPC;
+        unsigned targetSize;
+    };
+
+    std::ofstream oracleOutput;
+    std::ifstream oracleInput;
+    std::deque<OracleEntry> oracleEntries;
+    size_t oracleCursor = 0;
+    size_t oracleBlocked = 0;
+    uint64_t oracleRecorded = 0;
+    uint64_t oracleCommitted = 0;
+    uint64_t oracleRetired = 0;
+    bool oracleExhausted = false;
+    bool oracleFinished = false;
+    bool readOracleEntry();
+    void applyOracle(PredictorHistory &hist, const PCStateBase &pc);
+    void recordOracle(const StaticInstPtr &inst, const PCStateBase &pc,
+                      const PCStateBase &target);
 
     /** The BTB. */
     BranchTargetBuffer * btb;

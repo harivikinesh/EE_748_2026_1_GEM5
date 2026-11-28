@@ -2,6 +2,7 @@
 """EE 748 batch driver, distributed under the repository LICENSE."""
 
 import argparse
+import hashlib
 import json
 import shlex
 import subprocess
@@ -29,10 +30,29 @@ parser.add_argument("--l1i-replacement-policy")
 parser.add_argument("--l1d-replacement-policy")
 parser.add_argument("--l2-replacement-policy")
 parser.add_argument("--l3-replacement-policy", default="LRURP")
+oracle = parser.add_mutually_exclusive_group()
+oracle.add_argument(
+    "--oracle-record",
+    action="store_true",
+    help="Record a branch trace, extending the detailed run by the tail",
+)
+oracle.add_argument(
+    "--oracle-replay-root",
+    type=Path,
+    help="Replay traces from a completed --oracle-record batch",
+)
+parser.add_argument(
+    "--trace-tail-insts",
+    type=int,
+    default=100_000,
+    help="Extra detailed instructions recorded beyond the measurement window",
+)
 parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
-if min(args.jobs, args.detailed_insts) < 1:
-    parser.error("jobs and detailed instruction counts must be positive")
+if min(args.jobs, args.detailed_insts, args.trace_tail_insts) < 1:
+    parser.error(
+        "jobs, detailed instructions, and trace tail must be positive"
+    )
 root = args.benchmark_root.resolve()
 output = args.output_root.resolve()
 
@@ -44,7 +64,7 @@ specs = {
     "lbm": ("470.lbm", "lbm", 0, 93_000_000),
     "mcf": ("429.mcf", "mcf", 106000000, 306_000_000),
     "milc": ("433.milc", "milc", 0, 8_000_000),
-    "namd": ("444.namd", "namd", 1_446_000_000, 1_646_000_000),
+    #    "namd": ("444.namd", "namd", 1_446_000_000, 1_646_000_000),
     "sphinx": ("482.sphinx3", "sphinx_livepretend", 0, 0),
     "gamess": ("416.gamess", "gamess", 234_000_000, 434_000_000),
 }
@@ -67,10 +87,105 @@ for name in selected:
             f"{name}: expected 0 <= fast-forward <= O3 start (equal only when both 0)"
         )
 
+configuration = {
+    "benchmark_root": str(root),
+    "detailed_insts": args.detailed_insts,
+    "replacement_policies": {
+        level: getattr(args, f"{level}_replacement_policy")
+        for level in ("l1i", "l1d", "l2", "l3")
+    },
+    "positions": {name: list(specs[name][2:]) for name in selected},
+}
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+if not args.dry_run:
+    try:
+        configuration["gem5_sha256"] = file_hash(REPO / "build/X86/gem5.opt")
+        configuration["config_sha256"] = {
+            name: file_hash(REPO / "configs/ee748" / name)
+            for name in (
+                "se.py",
+                "se_kvm.py",
+                "se_run.py",
+                "run_benchmarks.py",
+            )
+        }
+        configuration["benchmark_sha256"] = {
+            name: file_hash(
+                root
+                / specs[name][0]
+                / "exe"
+                / f"{specs[name][1]}_base.gcc44-64bit"
+            )
+            for name in selected
+        }
+    except OSError as error:
+        parser.error(f"Cannot fingerprint run inputs: {error}")
+trace_root = (
+    args.oracle_replay_root.resolve() if args.oracle_replay_root else None
+)
+if trace_root and not args.dry_run:
+    try:
+        record = json.loads((trace_root / "batch-timing.json").read_text())
+        recorded_config = record["configuration"]
+        if (
+            record["status"] != "finished"
+            or record["oracle_mode"] != "record"
+            or record["trace_tail_insts"] < 1
+            or any(
+                recorded_config[key] != configuration[key]
+                for key in (
+                    "benchmark_root",
+                    "detailed_insts",
+                    "replacement_policies",
+                    "gem5_sha256",
+                    "config_sha256",
+                )
+            )
+            or any(
+                recorded_config["positions"].get(name)
+                != configuration["positions"][name]
+                for name in selected
+            )
+            or any(
+                recorded_config["benchmark_sha256"].get(name)
+                != configuration["benchmark_sha256"][name]
+                for name in selected
+            )
+        ):
+            raise ValueError("recording configuration does not match replay")
+        for name in selected:
+            trace = trace_root / name / "branch-trace.txt"
+            if (
+                record["exit_codes"].get(name) != 0
+                or (trace_root / name / "exit-code.txt").read_text().strip()
+                != "0"
+            ):
+                raise ValueError(f"{name}: trace run did not succeed")
+            with trace.open("rb") as stream:
+                if stream.readline() != b"GEM5_X86_BRANCH_TRACE_V1\n":
+                    raise ValueError(f"{name}: invalid trace header")
+                stream.seek(max(0, trace.stat().st_size - 128))
+                lines = stream.read().splitlines()
+                if not lines or not lines[-1].startswith(b"END "):
+                    raise ValueError(f"{name}: trace was not finalized")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(f"Cannot replay branch traces: {error}")
+
 
 def run(name):
     folder, executable, fastforward, detailed_start = specs[name]
-    if fastforward <= FAST_FORWARD_THRESHOLD:
+    # KVM overshoot varies per run, which would misalign trace and replay.
+    no_kvm = bool(args.oracle_record or trace_root)
+    if fastforward <= FAST_FORWARD_THRESHOLD and not no_kvm:
         fastforward = 0
     warmup = detailed_start - fastforward
     bench = root / folder
@@ -86,9 +201,12 @@ def run(name):
     elif name == "hmmer":
         inputs = [str(ref / "nph3.hmm"), str(ref / "swiss41")]
     elif name == "lbm":
+        # The path string shapes the process image, so replay must reuse
+        # the recording's exact path for the trace to stay aligned.
+        result_dir = trace_root / name if trace_root else out
         inputs = [
             "3000",
-            str(out / "reference.dat"),
+            str(result_dir / "reference.dat"),
             "0",
             "0",
             str(ref / "100_100_130_ldc.of"),
@@ -130,6 +248,20 @@ def run(name):
         "--binary",
         str(binary),
     ]
+    if no_kvm and fastforward > FAST_FORWARD_THRESHOLD:
+        command.append("--no-kvm")
+    if args.oracle_record:
+        command += [
+            "--branch-record-trace",
+            str(out / "branch-trace.txt"),
+            "--branch-trace-tail",
+            str(args.trace_tail_insts),
+        ]
+    elif trace_root:
+        command += [
+            "--branch-replay-trace",
+            str(trace_root / name / "branch-trace.txt"),
+        ]
     for level in ("l1i", "l1d", "l2"):
         policy = getattr(args, f"{level}_replacement_policy")
         if policy is not None:
@@ -222,6 +354,14 @@ finally:
         "benchmarks": selected,
         "exit_codes": dict(zip(selected, statuses)),
         "batch_exit_code": exit_code,
+        "configuration": configuration,
+        "oracle_mode": (
+            "record"
+            if args.oracle_record
+            else "replay" if trace_root else "off"
+        ),
+        "trace_tail_insts": args.trace_tail_insts if args.oracle_record else 0,
+        "oracle_trace_root": str(trace_root) if trace_root else None,
     }
     timing_path.write_text(json.dumps(record, indent=2) + "\n")
     print(f"Batch wall time: {elapsed:.1f} seconds; {timing_path}", flush=True)

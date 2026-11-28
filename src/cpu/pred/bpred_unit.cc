@@ -43,9 +43,12 @@
 #include "cpu/pred/bpred_unit.hh"
 
 #include <algorithm>
+#include <sstream>
 
 #include "arch/generic/pcstate.hh"
+#include "arch/x86/pcstate.hh"
 #include "base/compiler.hh"
+#include "base/logging.hh"
 #include "base/trace.hh"
 #include "debug/Branch.hh"
 
@@ -69,8 +72,162 @@ BPredUnit::BPredUnit(const Params &params)
       iPred(params.indirectBranchPred),
       stats(this)
 {
+    fatal_if(!params.oracleRecord.empty() && !params.oracleReplay.empty(),
+             "Branch oracle cannot record and replay simultaneously");
+    fatal_if((!params.oracleRecord.empty() || !params.oracleReplay.empty()) &&
+                 numThreads != 1,
+             "Branch oracle supports only one thread");
+    if (!params.oracleRecord.empty()) {
+        oracleOutput.open(params.oracleRecord);
+        fatal_if(!oracleOutput, "Cannot open branch trace for recording: %s",
+                 params.oracleRecord);
+        oracleOutput << "GEM5_X86_BRANCH_TRACE_V1\n";
+    }
+    if (!params.oracleReplay.empty()) {
+        oracleInput.open(params.oracleReplay);
+        fatal_if(!oracleInput, "Cannot open branch trace for replay: %s",
+                 params.oracleReplay);
+        std::string header;
+        std::getline(oracleInput, header);
+        fatal_if(header != "GEM5_X86_BRANCH_TRACE_V1",
+                 "Invalid branch trace header: %s", params.oracleReplay);
+    }
 }
 
+bool
+BPredUnit::readOracleEntry()
+{
+    if (oracleExhausted) {
+        return false;
+    }
+
+    std::string line;
+    fatal_if(!std::getline(oracleInput, line),
+             "Branch trace is truncated or missing its END marker");
+    if (line.rfind("END ", 0) == 0) {
+        std::istringstream footer(line);
+        std::string tag, extra;
+        uint64_t count;
+        fatal_if(!(footer >> tag >> count) || (footer >> extra),
+                 "Invalid branch trace footer");
+        fatal_if(count != oracleCommitted + oracleEntries.size(),
+                 "Branch trace footer count does not match records");
+        oracleExhausted = true;
+        return false;
+    }
+    OracleEntry entry;
+    unsigned taken;
+    std::string extra;
+    std::istringstream record(line);
+    fatal_if(!(record >> entry.pc >> entry.microPC >> entry.type >> taken >>
+               entry.targetPC >> entry.targetNPC >> entry.targetMicroPC >>
+               entry.targetNextMicroPC >> entry.targetSize) ||
+                 (record >> extra) || taken > 1 || entry.targetSize > 255 ||
+                 entry.type >= enums::Num_BranchType,
+             "Invalid branch trace record at index %llu",
+             oracleCommitted + oracleEntries.size());
+    entry.taken = taken;
+    oracleEntries.push_back(entry);
+    return true;
+}
+
+void
+BPredUnit::applyOracle(PredictorHistory &hist, const PCStateBase &pc)
+{
+    fatal_if(!dynamic_cast<const X86ISA::PCState *>(&pc),
+             "Branch oracle requires an x86 PC state");
+    // A non-branch squash can temporarily fetch off the recorded path.
+    // Use normal predictions until those younger histories are squashed;
+    // oracleCommit rejects any such branch that actually retires.
+    if (oracleBlocked ||
+        (oracleCursor == oracleEntries.size() && !readOracleEntry())) {
+        ++oracleBlocked;
+        return;
+    }
+    const auto &entry = oracleEntries[oracleCursor];
+    if (entry.pc != pc.instAddr() || entry.microPC != pc.microPC() ||
+        entry.type != static_cast<unsigned>(hist.type)) {
+        ++oracleBlocked;
+        return;
+    }
+
+    auto *target = dynamic_cast<X86ISA::PCState *>(hist.target.get());
+    fatal_if(!target, "Branch oracle requires an x86 target PC state");
+    target->pc(entry.targetPC);
+    target->npc(entry.targetNPC);
+    target->upc(entry.targetMicroPC);
+    target->nupc(entry.targetNextMicroPC);
+    target->size(entry.targetSize);
+    hist.predTaken = entry.taken;
+    set(hist.oracleTarget, *target);
+    hist.oracleMatched = true;
+    ++oracleCursor;
+}
+
+void
+BPredUnit::recordOracle(const StaticInstPtr &inst, const PCStateBase &pc,
+                        const PCStateBase &next_pc)
+{
+    const auto *target = dynamic_cast<const X86ISA::PCState *>(&next_pc);
+    fatal_if(!target, "Branch trace requires an x86 target PC state");
+    oracleOutput << pc.instAddr() << ' ' << pc.microPC() << ' '
+                 << static_cast<unsigned>(getBranchType(inst)) << ' '
+                 << (inst->isUncondCtrl() || pc.branching()) << ' '
+                 << target->pc() << ' ' << target->npc() << ' '
+                 << target->upc() << ' ' << target->nupc() << ' '
+                 << unsigned(target->size()) << '\n';
+    fatal_if(!oracleOutput, "Failed writing branch trace");
+    ++oracleRecorded;
+}
+
+void
+BPredUnit::oracleCommit(ThreadID tid, InstSeqNum seq_num,
+                        const StaticInstPtr &inst, const PCStateBase &pc)
+{
+    if (!oracleOutput.is_open() && !oracleInput.is_open()) {
+        return;
+    }
+
+    std::unique_ptr<PCStateBase> next_pc(pc.clone());
+    inst->advancePC(*next_pc);
+    if (oracleOutput.is_open()) {
+        recordOracle(inst, pc, *next_pc);
+        return;
+    }
+
+    auto it = std::find_if(
+        predHist[tid].rbegin(), predHist[tid].rend(),
+        [seq_num](const auto *hist) { return hist->seqNum == seq_num; });
+    fatal_if(it == predHist[tid].rend() || !(*it)->oracleMatched,
+             "Branch oracle divergence or trace exhausted at PC %#x "
+             "micro-PC %u, retired branch %llu",
+             pc.instAddr(), pc.microPC(), oracleRetired);
+    const auto *hist = *it;
+    fatal_if(!hist->oracleTarget || *hist->oracleTarget != *next_pc,
+             "Branch oracle next PC was incorrect at PC %#x micro-PC %u, "
+             "retired branch %llu",
+             pc.instAddr(), pc.microPC(), oracleRetired);
+    ++oracleRetired;
+}
+
+void
+BPredUnit::finishOracleTrace()
+{
+    fatal_if(oracleFinished, "Branch trace already finalized");
+    oracleFinished = true;
+    if (oracleOutput.is_open()) {
+        fatal_if(!oracleRecorded, "Branch trace recorded no branches");
+        oracleOutput << "END " << oracleRecorded << '\n';
+        oracleOutput.close();
+        fatal_if(!oracleOutput, "Failed to finalize branch trace");
+        inform("Recorded %llu committed branches in oracle trace",
+               oracleRecorded);
+    } else if (oracleInput.is_open()) {
+        fatal_if(!oracleRetired, "Branch oracle replay retired no branches");
+        inform("Replayed %llu committed branches with the oracle",
+               oracleRetired);
+    }
+}
 
 probing::PMUUPtr
 BPredUnit::pmuProbePoint(const char *name)
@@ -137,6 +294,9 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 
     BranchType brType = getBranchType(inst);
     hist = new PredictorHistory(tid, seqNum, pc.instAddr(), inst);
+    if (oracleOutput.is_open() || oracleInput.is_open()) {
+        hist->oracleMicroPC = pc.microPC();
+    }
 
     stats.lookups[tid][brType]++;
     ppBranches->notify(1);
@@ -322,6 +482,9 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
         inst->advancePC(*hist->target);
         hist->predTaken = false;
     }
+    if (oracleInput.is_open()) {
+        applyOracle(*hist, pc);
+    }
     stats.targetProvider[tid][hist->targetProvider]++;
 
     // The actual prediction is done.
@@ -394,6 +557,21 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 void
 BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
 {
+    if (oracleInput.is_open()) {
+        fatal_if(!hist->oracleMatched,
+                 "Branch oracle divergence or trace exhausted at PC %#x "
+                 "micro-PC %u, committed branch %llu",
+                 hist->pc, hist->oracleMicroPC, oracleCommitted);
+        fatal_if(hist->mispredict,
+                 "Branch oracle prediction was corrected at PC %#x, "
+                 "committed branch %llu",
+                 hist->pc, oracleCommitted);
+        fatal_if(oracleEntries.empty() || !oracleCursor,
+                 "Branch oracle history is inconsistent at commit");
+        oracleEntries.pop_front();
+        --oracleCursor;
+        ++oracleCommitted;
+    }
 
     stats.committed[tid][hist->type]++;
     if (hist->mispredict) {
@@ -480,6 +658,17 @@ BPredUnit::squash(const InstSeqNum &squashed_sn, ThreadID tid)
 void
 BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
 {
+    if (oracleInput.is_open()) {
+        if (history->oracleMatched) {
+            fatal_if(!oracleCursor || oracleBlocked,
+                     "Branch oracle history is inconsistent at squash");
+            --oracleCursor;
+        } else {
+            fatal_if(!oracleBlocked,
+                     "Branch oracle unmatched history is inconsistent");
+            --oracleBlocked;
+        }
+    }
 
     stats.squashes[tid][history->type]++;
     DPRINTF(Branch, "[tid:%i] [squash sn:%llu] Incorrect: %s\n",
