@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import shlex
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -62,11 +63,35 @@ specs = {
     "bzip2": ("401.bzip2", "bzip2", 0, 55_000_000),
     "hmmer": ("456.hmmer", "hmmer", 0, 16_000_000),
     "lbm": ("470.lbm", "lbm", 0, 93_000_000),
-    "mcf": ("429.mcf", "mcf", 106000000, 306_000_000),
+    "mcf": ("429.mcf", "mcf", 106_000_000, 306_000_000),
     "milc": ("433.milc", "milc", 0, 8_000_000),
-    #    "namd": ("444.namd", "namd", 1_446_000_000, 1_646_000_000),
+    "namd": ("444.namd", "namd", 1_446_000_000, 1_646_000_000),
     "sphinx": ("482.sphinx3", "sphinx_livepretend", 0, 0),
     "gamess": ("416.gamess", "gamess", 234_000_000, 434_000_000),
+    # Multiple reference workloads; the profiled input is unknown.
+    # "perlbench": ("400.perlbench", "perlbench", 251_000_000, 451_000_000),
+    # "gcc": ("403.gcc", "gcc", 0, 100_000_000),
+    "zeusmp": ("434.zeusmp", "zeusmp", 435_000_000, 635_000_000),
+    "gromacs": ("435.gromacs", "gromacs", 1_077_000_000, 1_277_000_000),
+    "cactusADM": ("436.cactusADM", "cactusADM", 790_000_000, 990_000_000),
+    "leslie3d": ("437.leslie3d", "leslie3d", 1_892_000_000, 2_092_000_000),
+    # "gobmk": ("445.gobmk", "gobmk", 0, 35_000_000),
+    # "soplex": ("450.soplex", "soplex", 2_762_000_000, 2_962_000_000),
+    "povray": ("453.povray", "povray", 67_000_000, 267_000_000),
+    "calculix": ("454.calculix", "calculix", 6_067_000_000, 6_267_000_000),
+    "sjeng": ("458.sjeng", "sjeng", 1_125_000_000, 1_325_000_000),
+    "GemsFDTD": ("459.GemsFDTD", "GemsFDTD", 1_613_000_000, 1_813_000_000),
+    "libquantum": (
+        "462.libquantum",
+        "libquantum",
+        1_026_000_000,
+        1_226_000_000,
+    ),
+    # "h264ref": ("464.h264ref", "h264ref", 2_581_000_000, 2_781_000_000),
+    "omnetpp": ("471.omnetpp", "omnetpp", 149_000_000, 349_000_000),
+    "wrf": ("481.wrf", "wrf", 2_529_000_000, 2_729_000_000),
+    # Xalan's executable and SPEC metadata are missing.
+    # "Xalan": ("483.xalancbmk", "Xalan", 457_000_000, 657_000_000),
 }
 selected = args.benchmarks or list(specs)
 if len(set(selected)) != len(selected):
@@ -226,7 +251,26 @@ def run(name):
     elif name == "gamess":
         inputs = []
         stdin = ref / "cytosine.2.config"
-    else:
+    elif name in ("zeusmp", "GemsFDTD", "wrf"):
+        inputs = []
+    elif name == "gromacs":
+        inputs = ["-silent", "-deffnm", "gromacs", "-nice", "0"]
+    elif name == "cactusADM":
+        inputs = ["benchADM.par"]
+    elif name == "leslie3d":
+        inputs = []
+        stdin = out / "leslie3d.in"
+    elif name == "povray":
+        inputs = ["SPEC-benchmark-ref.ini"]
+    elif name == "calculix":
+        inputs = ["-i", "hyperviscoplastic"]
+    elif name == "sjeng":
+        inputs = ["ref.txt"]
+    elif name == "libquantum":
+        inputs = ["1397", "8"]
+    elif name == "omnetpp":
+        inputs = ["omnetpp.ini"]
+    elif name == "sphinx":
         cwd = bench / "build/build_base_gcc44-64bit.0000"
         inputs = ["ctlfile", ".", "args.an4"]
     binary = bench / f"exe/{executable}_base.gcc44-64bit"
@@ -266,15 +310,25 @@ def run(name):
         policy = getattr(args, f"{level}_replacement_policy")
         if policy is not None:
             command += [f"--{level}-replacement-policy", policy]
-    if name == "gamess":
+    if name in (
+        "gamess",
+        "zeusmp",
+        "gromacs",
+        "cactusADM",
+        "leslie3d",
+        "calculix",
+        "GemsFDTD",
+        "wrf",
+    ):
         library = REPO.parent / "legacy-runtime/usr/lib/x86_64-linux-gnu"
         if not args.dry_run and not (library / "libgfortran.so.3").is_file():
-            print("gamess: run util/ee748/setup-gamess-runtime.sh first")
+            print(f"{name}: run util/ee748/setup-gamess-runtime.sh first")
             return 1
         command += ["--library-path", str(library)]
     if stdin:
         command += ["--stdin-file", str(stdin)]
-    if name == "namd":
+    argument_file = name in ("namd", "gromacs", "calculix")
+    if argument_file:
         command += ["--input-file", str(out / "arguments.txt")]
     elif inputs:
         command += ["--inputs", *inputs]
@@ -283,7 +337,7 @@ def run(name):
             f"{name}: cd {shlex.quote(str(cwd))} && {shlex.join(command)}",
             flush=True,
         )
-        if name == "namd":
+        if argument_file:
             print("arguments.txt: " + shlex.join(inputs), flush=True)
         return 0
     if out.exists():
@@ -296,16 +350,31 @@ def run(name):
         return 1
     print(f"{name}: starting; logs in {out}", flush=True)
     out.mkdir(parents=True)
-    if name == "gamess":
-        # GAMESS resolves its input and scratch files against its working dir.
-        import shutil
-
-        for source in ref.iterdir():
-            if source.is_file():
-                shutil.copy2(source, out / source.name)
-    if name == "namd":
-        (out / "arguments.txt").write_text(shlex.join(inputs) + "\n")
     try:
+        if name == "gamess":
+            for source in ref.iterdir():
+                if source.is_file():
+                    shutil.copy2(source, out / source.name)
+        if name in (
+            "zeusmp",
+            "gromacs",
+            "cactusADM",
+            "leslie3d",
+            "povray",
+            "calculix",
+            "sjeng",
+            "GemsFDTD",
+            "omnetpp",
+            "wrf",
+        ):
+            common = bench / "data/all/input"
+            if common.is_dir():
+                shutil.copytree(common, out, dirs_exist_ok=True)
+            shutil.copytree(ref, out, dirs_exist_ok=True)
+            if name == "wrf":
+                shutil.copy2(common / "le/32/RRTM_DATA", out / "RRTM_DATA")
+        if argument_file:
+            (out / "arguments.txt").write_text(shlex.join(inputs) + "\n")
         with (out / "run.log").open("w") as log:
             result = subprocess.run(
                 command,

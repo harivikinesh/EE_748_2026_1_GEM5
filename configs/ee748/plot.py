@@ -266,8 +266,8 @@ def get_pyplot():
 def report_speedup(baseline, experiment, experiment_name):
     def batch(root):
         data = json.loads((root / "batch-timing.json").read_text())
-        if data["status"] != "finished" or data["batch_exit_code"] != 0:
-            raise ValueError(f"{root}: batch did not finish successfully")
+        if data["status"] != "finished":
+            raise ValueError(f"{root}: batch did not finish")
         return data
 
     reference = batch(baseline)
@@ -299,6 +299,18 @@ def report_speedup(baseline, experiment, experiment_name):
             or (Path(name).name != name)
         ):
             raise ValueError("Invalid benchmark name in batch metadata")
+        failed_runs = [
+            str(root)
+            for root, data in ((baseline, reference), (experiment, replay))
+            if data["exit_codes"].get(name) != 0
+        ]
+        if failed_runs:
+            print(
+                f"Warning: {name}: skipping unsuccessful run(s): "
+                f"{', '.join(failed_runs)}",
+                file=sys.stderr,
+            )
+            continue
         trace_paths = []
         for root, parameter in (
             (baseline, "oracleRecord"),
@@ -338,7 +350,9 @@ def report_speedup(baseline, experiment, experiment_name):
         base_stats, oracle_stats = results
         if "Replayed " not in log:
             raise ValueError(f"{experiment / name}: oracle did not finalize")
-        if branch_counts(oracle_stats)["All"][1] != 0:
+        base_branches = branch_counts(base_stats)["All"][0]
+        oracle_branches, oracle_misses = branch_counts(oracle_stats)["All"]
+        if oracle_misses != 0:
             raise ValueError(f"{name}: oracle has committed branch misses")
         corrections = stat_value(
             oracle_stats, f"{BRANCH_STAT}.corrected_0::total"
@@ -356,8 +370,20 @@ def report_speedup(baseline, experiment, experiment_name):
         if base_ipc == 0:
             raise ValueError(f"{name}: baseline IPC is zero")
         rows.append(
-            (name, base_ipc, oracle_ipc, oracle_ipc / base_ipc, corrections)
+            (
+                name,
+                base_ipc,
+                oracle_ipc,
+                oracle_ipc / base_ipc,
+                (oracle_ipc / base_ipc - 1) * 100,
+                corrections,
+                base_branches,
+                oracle_branches,
+            )
         )
+
+    if not rows:
+        raise ValueError("No successful benchmark pairs to compare")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     csv_output = OUTPUT_DIR / f"{experiment_name}_speedup.csv"
@@ -368,15 +394,29 @@ def report_speedup(baseline, experiment, experiment_name):
                 "benchmark",
                 "baseline_ipc",
                 "oracle_ipc",
-                "speedup",
+                "oracle_normalized_ipc",
+                "speedup_percent",
                 "branch_corrections",
+                "baseline_committed_branches",
+                "oracle_committed_branches",
             )
         )
         writer.writerows(rows)
-    for name, base_ipc, oracle_ipc, speedup, corrections in rows:
+    for (
+        name,
+        base_ipc,
+        oracle_ipc,
+        normalized_ipc,
+        speedup_percent,
+        corrections,
+        base_branches,
+        oracle_branches,
+    ) in rows:
         print(
             f"{name}: {base_ipc:.4f} -> {oracle_ipc:.4f} IPC, "
-            f"{speedup:.4f}x"
+            f"{normalized_ipc:.4f} normalized, {speedup_percent:+.2f}%; "
+            f"committed branches: {base_branches} baseline, "
+            f"{oracle_branches} oracle"
         )
         if corrections:
             print(
@@ -391,21 +431,30 @@ def report_speedup(baseline, experiment, experiment_name):
     positions = range(len(rows))
     ax.bar(
         [position - 0.2 for position in positions],
-        [row[1] for row in rows],
+        [1.0 for row in rows],
         width=0.4,
         label="Baseline",
     )
     ax.bar(
         [position + 0.2 for position in positions],
-        [row[2] for row in rows],
+        [row[3] for row in rows],
         width=0.4,
         label="Oracle replay",
     )
     ax.set_xticks(list(positions))
     ax.set_xticklabels([row[0] for row in rows], rotation=45)
     ax.set_xlabel("Benchmark")
-    ax.set_ylabel("O3 core IPC")
-    ax.set_title("Baseline vs. branch oracle replay")
+    for position, row in zip(positions, rows):
+        ax.annotate(
+            f"{row[4]:+.2f}%",
+            (position + 0.2, row[3]),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+        )
+    ax.margins(y=0.15)
+    ax.set_ylabel("Normalized IPC (baseline = 1)")
+    ax.set_title("IPC improvement with branch oracle replay")
     ax.legend()
     fig.tight_layout()
     output = OUTPUT_DIR / f"{experiment_name}_ipc_comparison.png"
