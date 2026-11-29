@@ -302,6 +302,9 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
                "removed from graph"),
       ADD_STAT(squashedNonSpecRemoved, statistics::units::Count::get(),
                "Number of squashed non-spec instructions that were removed"),
+      ADD_STAT(ffOccupancy, statistics::units::Count::get(),
+               "[FREEFLOW] Sum over cycles of A/B/C queue occupancy "
+               "(divide by numCycles for the average)"),
       ADD_STAT(ffIssued, statistics::units::Count::get(),
                "[FREEFLOW] Instructions issued from each queue (A/B/C)"),
       ADD_STAT(ffHeadBlocked, statistics::units::Count::get(),
@@ -381,7 +384,9 @@ InstructionQueue::IQStats::IQStats(CPU *cpu, const unsigned &total_width)
     ffHeadBlocked.subname(FF_CQ, "CQ");
     ffFistInserts.prereq(ffFistInserts);
     ffFistInvalidates.prereq(ffFistInvalidates);
-
+    ffOccupancy.init(FF_NumQueues).flags(statistics::total);
+    ffOccupancy.subname(FF_AQ, "AQ"); ffOccupancy.subname(FF_BQ, "BQ");
+    ffOccupancy.subname(FF_CQ, "CQ");
     numIssuedDist
         .init(0,total_width,1)
         .flags(statistics::pdf)
@@ -926,6 +931,7 @@ InstructionQueue::ffUpdateHeadCounters()
     FreeflowTables &ff = cpu->freeflow;
 
     for (int q = 0; q < FF_NumQueues; ++q) {
+        iqStats.ffOccupancy[q] += ffQueues[q].size();
         if (!ffQueues[q].empty() && !ffQueues[q].front()->ffReady)
             ++iqStats.ffHeadBlocked[q];
     }

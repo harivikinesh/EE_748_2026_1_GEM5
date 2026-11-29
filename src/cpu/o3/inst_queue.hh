@@ -566,6 +566,8 @@ class InstructionQueue
         statistics::Vector ffHeadBlocked;
         /** [FREEFLOW] FIST insertions (A-Q head blocked > threshold). */
         statistics::Scalar ffFistInserts;
+        /** [FREEFLOW] Queue occupancy added over cycles **/
+        statistics::Vector ffOccupancy;
         /** [FREEFLOW] FIST invalidations (C-Q head waited < threshold). */
         statistics::Scalar ffFistInvalidates;
         // Also include number of instructions rescheduled and replayed.
