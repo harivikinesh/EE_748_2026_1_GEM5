@@ -113,9 +113,7 @@ def branch_counts(stats):
     return counts
 
 
-def report_branches(experiment, experiment_name):
-    rows = []
-    failed = False
+def benchmark_directories(experiment):
     timing_file = experiment / "batch-timing.json"
     if timing_file.exists():
         try:
@@ -136,29 +134,28 @@ def report_branches(experiment, experiment_name):
                 raise ValueError("invalid or unfinished batch")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{timing_file}: {exc}") from exc
-        benchmarks = [experiment / name for name in sorted(names)]
-    else:
-        benchmarks = sorted(
-            path for path in experiment.iterdir() if path.is_dir()
-        )
-    for benchmark in benchmarks:
+        return [experiment / name for name in sorted(names)]
+    return sorted(path for path in experiment.iterdir() if path.is_dir())
+
+
+def benchmark_stats(experiment, benchmark):
+    exit_code = (benchmark / "exit-code.txt").read_text().strip()
+    if exit_code != "0":
+        raise ValueError(f"simulation exit code is {exit_code!r}")
+    log = (benchmark / "run.log").read_text()
+    if not re.search(r"Simulated .* instructions on .+ \(detailed\)", log):
+        raise ValueError("detailed phase completion not found in run.log")
+    return read_stats(
+        benchmark / "stats.log", first_dump=uses_first_dump(experiment)
+    )
+
+
+def report_branches(experiment, experiment_name):
+    rows = []
+    failed = False
+    for benchmark in benchmark_directories(experiment):
         try:
-            exit_code = (benchmark / "exit-code.txt").read_text().strip()
-            if exit_code != "0":
-                raise ValueError(f"simulation exit code is {exit_code!r}")
-            log = (benchmark / "run.log").read_text()
-            if not re.search(
-                r"Simulated .* instructions on .+ \(detailed\)", log
-            ):
-                raise ValueError(
-                    "detailed phase completion not found in run.log"
-                )
-            counts = branch_counts(
-                read_stats(
-                    benchmark / "stats.log",
-                    first_dump=uses_first_dump(experiment),
-                )
-            )
+            counts = branch_counts(benchmark_stats(experiment, benchmark))
         except (OSError, ValueError) as exc:
             print(f"Warning: {benchmark}: {exc}", file=sys.stderr)
             failed = True
@@ -200,6 +197,128 @@ def report_branches(experiment, experiment_name):
         )
         writer.writerows(rows)
     print(f"\nSaved branch statistics to {output}")
+    return failed
+
+
+def motivation_metrics(stats):
+    counts = branch_counts(stats)
+    instructions = stat_value(stats, INST_STAT)
+    if not instructions or not instructions.is_integer():
+        raise ValueError("invalid committed instruction count")
+    direction = []
+    for name in (
+        "condCorrectBasePred",
+        "condCorrectOverridden",
+        "condWrongBasePred",
+        "condWrongOverridden",
+    ):
+        value = stat_value(stats, f"{BRANCH_STAT}.{name}")
+        if not value.is_integer():
+            raise ValueError(f"{name} is not an integer")
+        direction.append(int(value))
+    direction_total = sum(direction)
+    direction_misses = sum(direction[2:])
+    conditional, conditional_misses = counts["Conditional"]
+    all_branches, all_misses = counts["All"]
+    return {
+        "committed_instructions": int(instructions),
+        "ipc": stat_value(stats, IPC_STAT),
+        "committed_branches": all_branches,
+        "committed_conditional_branches": conditional,
+        "conditional_branches_per_1000_instructions": (
+            1000 * conditional / instructions
+        ),
+        "conditional_predictor_decisions": direction_total,
+        "conditional_direction_misses": direction_misses,
+        "conditional_direction_miss_percent": (
+            100 * direction_misses / direction_total
+            if direction_total
+            else None
+        ),
+        "conditional_direction_mpki": 1000 * direction_misses / instructions,
+        "conditional_next_pc_misses": conditional_misses,
+        "conditional_next_pc_miss_percent": (
+            100 * conditional_misses / conditional if conditional else None
+        ),
+        "conditional_next_pc_mpki": 1000 * conditional_misses / instructions,
+        "all_next_pc_misses": all_misses,
+        "all_next_pc_mpki": 1000 * all_misses / instructions,
+        "conditional_share_of_next_pc_misses_percent": (
+            100 * conditional_misses / all_misses if all_misses else None
+        ),
+    }
+
+
+def report_motivation(experiment, experiment_name):
+    timing_file = experiment / "batch-timing.json"
+    if timing_file.exists():
+        batch = json.loads(timing_file.read_text())
+        if batch.get("oracle_mode") == "replay":
+            raise ValueError(
+                "Motivation report requires a baseline, not replay"
+            )
+
+    rows = []
+    failed = False
+    for benchmark in benchmark_directories(experiment):
+        try:
+            metrics = motivation_metrics(
+                benchmark_stats(experiment, benchmark)
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Warning: {benchmark}: {exc}", file=sys.stderr)
+            failed = True
+            continue
+        rows.append({"benchmark": benchmark.name, **metrics})
+        rate = metrics["conditional_direction_miss_percent"]
+        rate_text = f"{rate:.2f}%" if rate is not None else "N/A"
+        print(
+            f"{benchmark.name}: conditional direction misses "
+            f"{metrics['conditional_direction_misses']} "
+            f"({rate_text}, "
+            f"{metrics['conditional_direction_mpki']:.3f} MPKI); "
+            f"conditional next-PC misses "
+            f"{metrics['conditional_next_pc_misses']}"
+        )
+    if not rows:
+        raise ValueError(
+            f"No valid motivation statistics found in {experiment}"
+        )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output = OUTPUT_DIR / f"{experiment_name}_motivation.csv"
+    with output.open("w", newline="") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Saved motivation statistics to {output}")
+
+    plt = get_pyplot()
+    for key, label, suffix in (
+        (
+            "conditional_direction_mpki",
+            "Conditional direction misses per 1,000 committed instructions",
+            "conditional_direction_mpki",
+        ),
+        (
+            "conditional_next_pc_mpki",
+            "Conditional next-PC misses per 1,000 committed instructions",
+            "conditional_next_pc_mpki",
+        ),
+    ):
+        fig, ax = plt.subplots(figsize=(max(8, len(rows)), 5))
+        ax.bar([row["benchmark"] for row in rows], [row[key] for row in rows])
+        ax.set_xlabel("Benchmark")
+        ax.set_ylabel(label)
+        ax.set_title(f"{label}: {experiment_name}")
+        ax.tick_params(axis="x", labelrotation=45)
+        fig.tight_layout()
+        output = OUTPUT_DIR / f"{experiment_name}_{suffix}.png"
+        try:
+            fig.savefig(output, dpi=150)
+        finally:
+            plt.close(fig)
+        print(f"Saved plot to {output}")
     return failed
 
 
@@ -472,12 +591,18 @@ def main():
         required=True,
         help="experiment folder under RESULTS_ROOT, e.g. baseline",
     )
-    parser.add_argument(
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument(
         "--branch-stats",
         action="store_true",
         help="report committed branch counts and next-PC mispredictions",
     )
-    parser.add_argument(
+    reports.add_argument(
+        "--motivation",
+        action="store_true",
+        help="report baseline conditional direction and next-PC misses",
+    )
+    reports.add_argument(
         "--baseline",
         help="trace-recording baseline folder to compare with this replay",
     )
@@ -493,8 +618,6 @@ def main():
         parser.error(f"experiment directory not found: {experiment}")
 
     if args.baseline:
-        if args.branch_stats:
-            parser.error("--baseline and --branch-stats are separate reports")
         if (
             args.baseline in ("", ".", "..")
             or Path(args.baseline).name != args.baseline
@@ -517,6 +640,22 @@ def main():
             configparser.Error,
         ) as exc:
             parser.exit(1, f"Cannot compare results: {exc}\n")
+        return
+
+    if args.motivation:
+        try:
+            failed = report_motivation(experiment, args.results)
+        except ImportError:
+            parser.exit(
+                1,
+                "Install matplotlib with: python3 -m pip install matplotlib\n",
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.exit(1, f"Cannot report motivation: {exc}\n")
+        if failed:
+            parser.exit(
+                1, "Some benchmark results were invalid; see warnings\n"
+            )
         return
 
     if args.branch_stats:
